@@ -1,5 +1,6 @@
 # --- Build output ---
 build/
+build-debug/
 cmake-build-*/
 out/
 bin/
@@ -54,3 +55,8 @@ third_party/*/
 
 # --- Local notes (not tracked) ---
 docs/
+# --- Generated tokenizer files ---
+models/qwen2.5-0.5b/vocab.json
+models/qwen2.5-0.5b/merges.txt
+models/qwen2.5-0.5b/special_tokens.json
+models/qwen2.5-0.5b/chat_template.txt
