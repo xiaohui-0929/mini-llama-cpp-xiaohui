@@ -61,6 +61,7 @@ set(MINI_LLAMA_CORE_SOURCES
     src/CLI/generate_mode.cc
     src/CLI/inspect_gguf_mode.cc
     src/gguf/gguf.cc
+    src/gguf/gguf_loader.cc
 )
 
 # --- Main executable ---
