@@ -106,6 +106,15 @@ public:
 
     bool Load(const std::string& vocab_path, const std::string& merges_path,
               const std::string& special_path);
+
+    /*
+    * 基于 Gguf数据创建 BpeTokenizer
+    * qwen格式没有 unk_id 置为默认 -1
+    */
+    bool LoadFromData(const std::vector<std::string>& vocab, 
+                      const std::vector<std::string>& merge,
+                      const std::vector<int32_t>& token_type,
+                      int bos_id, int eos_id, int unk_id = -1);
     
     std::vector<int> Encode(const std::string& text) const override;
     std::string DecodeToken(int token) const override;

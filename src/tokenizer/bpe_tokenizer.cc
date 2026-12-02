@@ -306,8 +306,7 @@ void BpeTokenizer::BuildByteMappings() {
 bool BpeTokenizer::Load(const std::string& vocab_path, 
                         const std::string& merges_path,
                         const std::string& special_path) {
-    BuildByteMappings();
-    
+
     auto skipSpace = [](size_t& pos, const std::string& content) {
         while (pos < content.size() &&
             std::isspace(static_cast<unsigned char>(content[pos]))) {
@@ -315,11 +314,17 @@ bool BpeTokenizer::Load(const std::string& vocab_path,
         }
     };
 
+    std::vector<std::pair<std::string, int>> vocabInfo;
+    std::vector<std::string> vocab;
+    std::vector<std::string> merge;
+    std::vector<int32_t> token_type;
+    int bos_id = -1, eos_id = -1, unk_id = -1; 
+
     // Load vocab.json: { "token": id, ... }
     {
         std::ifstream f(vocab_path);
         if (!f.is_open()) {
-            std::cerr << "Failed to open vocab: " << vocab_path << std::endl;
+            std::cerr << "(Load BpeTokenizer) Failed to open vocab: " << vocab_path << std::endl;
             return false;
         }
         std::stringstream buf;
@@ -333,7 +338,7 @@ bool BpeTokenizer::Load(const std::string& vocab_path,
         if (pos < content.size() && content[pos] == '{') {
             ++pos;
         }
-        // 循环记录vocab_
+        // 循环记录vocab
         while (pos < content.size()) {
             skipSpace(pos, content);
             // 终止位置 '}' 结束
@@ -358,12 +363,12 @@ bool BpeTokenizer::Load(const std::string& vocab_path,
             }
             // 如果val解析为负数 说明解析有问题 应该返回失败
             if (val < 0) {
-                std::cerr << "Invalid negative token id " << val
+                std::cerr << "(Load BpeTokenizer) Invalid negative token id " << val
                 << " for token: " << key << std::endl;
                 return false;
             }
-            // 记录vocab_
-            vocab_[key] = val;
+            // 记录vocab
+            vocabInfo.emplace_back(key, val);
 
             skipSpace(pos, content);
             // 分割位置 ',' 跳过
@@ -371,35 +376,46 @@ bool BpeTokenizer::Load(const std::string& vocab_path,
                 ++pos;
             }
         }
-        if (vocab_.empty()) {
-            std::cerr << "Vocab is empty" << std::endl;
+        if (vocabInfo.empty()) {
+            std::cerr << "(Load BpeTokenizer) vocabInfo is empty" << std::endl;
             return false;
         }
         // 寻找最大id
         int max_id = 0;
-        for (const auto& kv : vocab_) {
+        for (const auto& kv : vocabInfo) {
             if (kv.second > max_id) {
                 max_id = kv.second;
             }
         }
-        // 记录id_to_token_映射
-        id_to_token_.resize(max_id + 1);
-        for (const auto& kv : vocab_) {
-            id_to_token_[kv.second] = kv.first;
+        
+        // vocabInfo 排序
+        std::sort(vocabInfo.begin(), vocabInfo.end(),
+                [](const auto& a, const auto& b) {
+                    return a.second < b.second;
+                });
+        // id重复性/连续性检查
+        std::vector<int> seen((max_id + 1), 0);
+        for (const auto& v : vocabInfo) {
+            if (seen[v.second] != 0) {
+                std::cerr << "(BpeTokenizer::Load) duplicate token id: "
+                        << v.second << std::endl;
+                return false;
+            }
+            seen[v.second] = 1;
         }
-        // 收集特殊token 如<|im_start|>
-        for (const auto& kv : vocab_) {
-            if (kv.first.size() >= 4 && kv.first.front() == '<' &&
-                kv.first[1] == '|' && kv.first[kv.first.size() - 2] == '|' &&
-                kv.first.back() == '>') {
-                special_tokens_.push_back({kv.first, kv.second});
+        for (size_t i = 0; i < seen.size(); ++i) {
+            if (seen[i] == 0) {
+                std::cerr << "(BpeTokenizer::Load) token ids must be contiguous, not contiguous id: "
+                        << i << std::endl;
+                return false;
             }
         }
-        // 对特殊token进行排序
-        std::sort(special_tokens_.begin(), special_tokens_.end(),
-                [](const auto& a, const auto& b) {
-                    return a.first.size() > b.first.size();
-                });
+        
+        // 获取经过排序的vocab
+        vocab.reserve(max_id + 1);
+        for (const auto& v : vocabInfo) {
+            vocab.emplace_back(v.first);
+        }
     }
 
     // Load merges.txt: "token1 token2" per line
@@ -410,13 +426,8 @@ bool BpeTokenizer::Load(const std::string& vocab_path,
             return false;
         }
         std::string line;
-        int rank = 0;
         while (std::getline(f, line)) {
-            std::stringstream ss(line);
-            std::string a, b;
-            if (ss >> a >> b) {
-                merge_ranks_[{a, b}] = rank++;
-            }
+            merge.emplace_back(line);
         }
     }
 
@@ -460,14 +471,116 @@ bool BpeTokenizer::Load(const std::string& vocab_path,
                 return -1;
             }
         };
-        bos_id_ = find_int("bos_id");
-        eos_id_ = find_int("eos_id");
-        unk_id_ = find_int("unk_id");
+        bos_id = find_int("bos_id");
+        eos_id = find_int("eos_id");
+        unk_id = find_int("unk_id");
     }
 
+    // 创建逻辑统一在 LoadFromData内进行
+    return LoadFromData(vocab, merge, token_type, bos_id, eos_id, unk_id);
+}
+
+bool BpeTokenizer::LoadFromData(const std::vector<std::string>& vocab, 
+                                const std::vector<std::string>& merge,
+                                const std::vector<int32_t>& token_type,
+                                int bos_id, int eos_id, int unk_id) {
+    
+    if (vocab.empty()) {
+        std::cerr << "(LoadFromData) vocab is empty" << std::endl;
+        return false;
+    }
+    if (!token_type.empty() && token_type.size() != vocab.size()) {
+        std::cerr << "(LoadFromData) token_type size mismatch: "
+                << token_type.size() << " vs " << vocab.size() << std::endl;
+        return false;
+    }
+    auto valid_id = [&](int id) {
+        return id >= 0 && static_cast<size_t>(id) < vocab.size();
+    };
+    if (bos_id >= 0 && !valid_id(bos_id)) {
+        std::cerr << "(LoadFromData) bos_id " << bos_id << " not valid" << std::endl;
+        return false;
+    }
+    if (eos_id >= 0 && !valid_id(eos_id)) {
+        std::cerr << "(LoadFromData) eos_id " << eos_id << " not valid" << std::endl;
+        return false;
+    }
+    if (unk_id >= 0 && !valid_id(unk_id)) {
+        std::cerr << "(LoadFromData) unk_id " << unk_id << " not valid" << std::endl;
+        return false;
+    }
+
+    // 重置状态
+    vocab_.clear();
+    id_to_token_.clear();
+    merge_ranks_.clear();
+    special_tokens_.clear();
+
+    // 构建 b2u_ u2b_
+    BuildByteMappings();
+
+    // 通过入参设置 vocab_ id_to_token_ special_tokens_
+    vocab_.reserve(vocab.size());
+    id_to_token_.reserve(vocab.size());
+    size_t token_id = 0;
+    for (const auto& token : vocab) {
+        vocab_[token] = token_id;
+        id_to_token_.push_back(token);
+        // 记录special_tokens_
+        if (!token_type.empty()) {
+            // 显式传入 token_type
+            if (token_type.size() > token_id &&
+                (token_type[token_id] == 3 || token_type[token_id] == 4)) {
+                special_tokens_.push_back({token, static_cast<int>(token_id)});
+            }
+        } else {
+            // 未传入 token_type 退化为通过特定格式查找
+            if (token.size() >= 4 && token.front() == '<' &&
+                token[1] == '|' && token[token.size() - 2] == '|' &&
+                token.back() == '>') {
+                special_tokens_.push_back({token, static_cast<int>(token_id)});
+            }
+        }
+        ++token_id;
+    }
+    // special_tokens_去重 + 排序
+    std::sort(special_tokens_.begin(), special_tokens_.end(),
+                [](const auto& a, const auto& b) {
+                    return a.second < b.second;
+                });
+
+    special_tokens_.erase(
+        std::unique(special_tokens_.begin(), special_tokens_.end(),
+                [](const auto& a, const auto& b) {
+                    return a.second == b.second;
+                }),
+        special_tokens_.end()
+    );
+    std::sort(special_tokens_.begin(), special_tokens_.end(),
+                [](const auto& a, const auto& b) {
+                    return a.first.size() > b.first.size();
+                });
+
+    // 通过入参设置 merge_ranks_
+    int rank = 0;
+    for (const auto& merge_pair : merge) {
+        std::istringstream ss(merge_pair);
+        std::string a, b;
+        if (!(ss >> a >> b)) {
+            continue;
+        }
+        merge_ranks_.emplace(std::make_pair(a, b), rank++);
+    }
+    // bos_id_ eos_id_ unk_id_
+    bos_id_ = bos_id;
+    eos_id_ = eos_id;
+    unk_id_ = unk_id;
+
+    // 解析数据显示
     std::cout << "BPE tokenizer loaded: vocab=" << vocab_.size()
               << " merges=" << merge_ranks_.size() << " bos=" << bos_id_
               << " eos=" << eos_id_ << " unk=" << unk_id_ << std::endl;
+
     return true;
 }
 
