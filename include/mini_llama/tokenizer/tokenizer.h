@@ -104,12 +104,15 @@ public:
     BpeTokenizer() = default;
     ~BpeTokenizer() override = default;
 
+    /**
+     * 通过文件加载时 对外暴露的接口
+     */
     bool Load(const std::string& vocab_path, const std::string& merges_path,
               const std::string& special_path);
 
     /*
-    * 基于 Gguf数据创建 BpeTokenizer
-    * qwen格式没有 unk_id 置为默认 -1
+    * 统一的 BpeTokenizer 数据创建接口
+    * unk_id 是可选项 置为默认 -1
     */
     bool LoadFromData(const std::vector<std::string>& vocab, 
                       const std::vector<std::string>& merge,

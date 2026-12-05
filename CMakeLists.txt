@@ -62,6 +62,7 @@ set(MINI_LLAMA_CORE_SOURCES
     src/CLI/inspect_gguf_mode.cc
     src/gguf/gguf.cc
     src/gguf/gguf_loader.cc
+    src/gguf/gguf_tokenizer.cc
 )
 
 # --- Main executable ---
@@ -90,6 +91,8 @@ set(TEST_SOURCES
     tests/test_sampler.cc
     tests/test_chat.cc
     tests/test_gguf.cc
+    tests/test_gguf_tokenizer.cc
+    tests/test_gguf_loader.cc
 )
 
 add_executable(mini-llama-tests ${TEST_SOURCES})
