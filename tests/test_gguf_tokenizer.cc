@@ -117,9 +117,12 @@ bool TestGgufTokenizerMissingFile() {
  * 没有 system 消息时自动注入默认 system。
  */
 bool TestChatTemplateFromGgufQwen2() {
+    std::string error;
     const std::string tmpl = mini_llama::LoadChatTemplateFromGguf(
-        SourcePath("tests/data/gguf/chat_template_qwen2.gguf"));
+        SourcePath("tests/data/gguf/chat_template_qwen2.gguf"), error);
     MINI_LLAMA_ASSERT_TRUE(!tmpl.empty());
+    MINI_LLAMA_ASSERT_TRUE(error.empty());
+
     MINI_LLAMA_ASSERT_TRUE(tmpl.find("{% for message in messages %}") !=
                            std::string::npos);
 
@@ -141,8 +144,10 @@ bool TestChatTemplateFromGgufQwen2() {
  * 已有 system 消息时，使用自定义 system，不再注入默认 system。
  */
 bool TestChatTemplateFromGgufKeepsSystemMessage() {
+    std::string error;
     const std::string tmpl = mini_llama::LoadChatTemplateFromGguf(
-        SourcePath("tests/data/gguf/chat_template_qwen2.gguf"));
+        SourcePath("tests/data/gguf/chat_template_qwen2.gguf"), error);
+    MINI_LLAMA_ASSERT_TRUE(error.empty());
 
     PromptBuilder builder;
     builder.SetChatTemplate(tmpl);
@@ -164,13 +169,17 @@ bool TestChatTemplateFromGgufKeepsSystemMessage() {
  * 其他架构返回空串。minimal.gguf 是 arch=qwen2 且没有模板。
  */
 bool TestChatTemplateMissingUsesArchFallback() {
+    std::string error;
     MINI_LLAMA_ASSERT_TRUE(
         mini_llama::LoadChatTemplateFromGguf(
-            SourcePath("tests/data/gguf/minimal.gguf")) == "qwen2");
+            SourcePath("tests/data/gguf/minimal.gguf"), error) == "qwen2");
+    MINI_LLAMA_ASSERT_TRUE(error.empty());
+
     MINI_LLAMA_ASSERT_TRUE(
         mini_llama::LoadChatTemplateFromGguf(SourcePath(
-            "tests/data/gguf/chat_template_llama_no_template.gguf"))
+            "tests/data/gguf/chat_template_llama_no_template.gguf"), error)
             .empty());
+    MINI_LLAMA_ASSERT_TRUE(error.empty());
     return true;
 }
 
@@ -178,18 +187,22 @@ bool TestChatTemplateMissingUsesArchFallback() {
  * tokenizer.chat_template 不是 string 类型：忽略，走架构回退。
  */
 bool TestChatTemplateNonStringFallsBack() {
+    std::string error;
     MINI_LLAMA_ASSERT_TRUE(
         mini_llama::LoadChatTemplateFromGguf(
-            SourcePath("tests/data/gguf/chat_template_non_string.gguf")) ==
+            SourcePath("tests/data/gguf/chat_template_non_string.gguf"), error) ==
         "qwen2");
+    MINI_LLAMA_ASSERT_TRUE(error.empty());
     return true;
 }
 
 bool TestChatTemplateMissingFile() {
+    std::string error;
     MINI_LLAMA_ASSERT_TRUE(
         mini_llama::LoadChatTemplateFromGguf(
-            SourcePath("tests/data/gguf/does_not_exist.gguf"))
+            SourcePath("tests/data/gguf/does_not_exist.gguf"), error)
             .empty());
+    MINI_LLAMA_ASSERT_TRUE(!error.empty());
     return true;
 }
 

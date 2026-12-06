@@ -110,11 +110,21 @@ LoadedModel LoadModelAndTokenizer(
     bool is_gguf = IsGgufFile(model_path);
 
     if (is_gguf) {
+        // 外部先调用reader加载
+        std::string error;
+        GgufReader reader;
+        if (!reader.Open(model_path, error)) {
+            result.model.load_error = "GGUF parse error: " + error;
+            return result;
+        }
+
         // 加载GGUF文件模型
-        result.model = LoadGgufModel(model_path);
+        result.model = LoadGgufModel(reader);
         if (!result.model.loaded){
             return result;
         }    
+        std::cout << "GGUF model loaded successfully from " << model_path << std::endl;
+
         // 加载tokenizer
         if (!explicit_tokenizer_path.empty()) {
             std::string vocab_path;
@@ -147,7 +157,7 @@ LoadedModel LoadModelAndTokenizer(
         } else {
             // 尝试从GGUF文件内读取metadata 创建 GGUFTokenizer
             std::string tok_err;
-            result.tokenizer = CreateGgufTokenizer(model_path, tok_err);
+            result.tokenizer = CreateGgufTokenizer(reader, tok_err);
             if (!result.tokenizer) {
                 result.model.loaded = false;
                 result.model.load_error = "Failed to load gguf tokenizer: " + tok_err;
@@ -155,8 +165,7 @@ LoadedModel LoadModelAndTokenizer(
             }
         }
         // 加载chat template
-        result.chat_template = LoadChatTemplateFromGguf(model_path);
-
+        result.chat_template = LoadChatTemplateFromGguf(reader);
     } else {
         // 获取 JSON+BIN 格式的配置文件路径
         if (std::filesystem::is_directory(path)) {

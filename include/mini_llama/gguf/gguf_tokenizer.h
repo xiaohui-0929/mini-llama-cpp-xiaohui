@@ -12,6 +12,13 @@ namespace mini_llama {
  */    
 std::unique_ptr<ITokenizer> CreateGgufTokenizer(const std::string& gguf_path, std::string& error);
 
+// 前置声明
+class GgufReader;
+/**
+ * 重载CreateGgufTokenizer
+ */
+std::unique_ptr<ITokenizer> CreateGgufTokenizer(const GgufReader& reader, std::string& error);
+
 }   // namespace mini_llama
 
 #endif  // INCLUDE_MINI_LLAMA_GGUF_TOKENIZER_H_

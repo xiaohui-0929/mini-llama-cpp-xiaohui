@@ -43,7 +43,14 @@ private:
 /**
  * 通过gguf文件加载chat template
  */
-std::string LoadChatTemplateFromGguf(const std::string& gguf_path);
+std::string LoadChatTemplateFromGguf(const std::string& gguf_path, std::string& error);
+
+// 前置声明
+class GgufReader;
+/**
+ * 重载LoadChatTemplateFromGguf
+ */
+std::string LoadChatTemplateFromGguf(const GgufReader& reader);
 
 }  // namespace mini_llama
 

@@ -13,6 +13,13 @@ namespace mini_llama {
  */
 MiniLlamaModel LoadGgufModel(const std::string& gguf_path);
 
+// 前置声明
+class GgufReader;
+/**
+ * 重载LoadGgufModel
+ */
+MiniLlamaModel LoadGgufModel(GgufReader& reader);
+
 }   // namespace mini_llama
 
 #endif  // INCLUDE_MINI_LLAMA_GGUF_LOADER_H_

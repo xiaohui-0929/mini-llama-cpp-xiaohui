@@ -126,6 +126,17 @@ std::unique_ptr<ITokenizer> CreateGgufTokenizer(const std::string& gguf_path, st
         return nullptr;
     }
 
+    return CreateGgufTokenizer(reader, error);
+}
+
+std::unique_ptr<ITokenizer> CreateGgufTokenizer(const GgufReader& reader, std::string& error) {
+    error.clear();
+    
+    if (!reader.Loaded()) {
+        error = "(CreateGgufTokenizer) reader not loaded";
+        return nullptr;
+    }
+    
     // 确认当前tokenizer风格是否为 gpt2 (其他风格不是bpe类型的tokenizer)
     const auto* modelKV = reader.GetMetadataByKey("tokenizer.ggml.model");
     if (modelKV == nullptr ||

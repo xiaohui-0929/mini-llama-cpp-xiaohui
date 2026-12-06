@@ -1021,15 +1021,18 @@ std::string PromptBuilder::BuildQwen2(const std::vector<ChatMessage>& messages) 
     return prompt;
 }
 
-std::string LoadChatTemplateFromGguf(const std::string& gguf_path) {
-    std::string result;
-    std::string error;
+std::string LoadChatTemplateFromGguf(const std::string& gguf_path, std::string& error) {
+    error.clear();
     GgufReader reader;
     if (!reader.Open(gguf_path, error)) {
-        // todo 后续reader应该整合为一次读取
-        return result;
+        return "";
     }
+    return LoadChatTemplateFromGguf(reader);
+}
 
+std::string LoadChatTemplateFromGguf(const GgufReader& reader) {
+    std::string result;
+    
     auto get_string = [&reader](const std::string& key) -> const std::string* {
         const GgufMetadataKV* kv = reader.GetMetadataByKey(key);
         if (kv == nullptr || kv->value.value_type != GgufMetadataValueType::kgguf_string) {

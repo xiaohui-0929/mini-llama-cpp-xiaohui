@@ -533,6 +533,16 @@ MiniLlamaModel LoadGgufModel(const std::string& gguf_path) {
         model.load_error = "GGUF parse error: " + error;
         return model;
     }
+    return LoadGgufModel(reader);
+}
+
+MiniLlamaModel LoadGgufModel(GgufReader& reader) {
+    MiniLlamaModel model;
+
+    if (!reader.Loaded()) {
+        model.load_error = "reader not loaded";
+        return model;
+    }
 
     try {
         model.config = BuildConfig(reader);
@@ -634,7 +644,6 @@ MiniLlamaModel LoadGgufModel(const std::string& gguf_path) {
     std::cout << "\n";
 
     model.loaded = true;
-    std::cout << "GGUF model loaded successfully from " << gguf_path << std::endl;
     return model;
 }
 
