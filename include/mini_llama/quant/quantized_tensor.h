@@ -1,0 +1,88 @@
+#ifndef INCLUDE_MINI_LLAMA_QUANTIZED_TENSOR_H_
+#define INCLUDE_MINI_LLAMA_QUANTIZED_TENSOR_H_
+
+#include <cstdint>
+#include <vector>
+#include <string>
+#include <stdexcept>
+
+#include "mini_llama/tensor_and_Ops/tensor.h"
+
+namespace mini_llama {
+
+// 量化类型
+enum class QuantType {
+    kF32,
+    kQ80,
+};
+
+//-------------------------------------------------------------------------
+// Q8_0 block layout 和ggml保持一致
+//-------------------------------------------------------------------------
+constexpr int kQ80BlockSize = 32;
+
+struct BlockQ80 {
+    uint16_t d;     // FP16 block的缩放因子
+    int8_t qs[32];  // int8 32个量化值
+};
+
+static_assert(sizeof(BlockQ80) == sizeof(uint16_t) + kQ80BlockSize, 
+              "worng Q8_0 block size");
+
+//-------------------------------------------------------------------------
+// QuantizedTensor
+//-------------------------------------------------------------------------
+struct QuantizedTensor {
+    QuantType type = QuantType::kF32;
+    std::vector<int> shape;
+
+    std::vector<float> f32_data;
+    std::vector<BlockQ80> q8_0_data;
+
+    // 获取元素个数
+    size_t num_elements() const {
+        size_t n = 1;
+        for (int d : shape) {
+            n *= static_cast<size_t>(d);
+        }
+        return n;
+    }
+
+    // 输出shape的字符串表达
+    std::string ShapeStringShort() const {
+        std::string s = "[";
+        for (size_t i = 0; i < shape.size(); ++i) {
+            s += std::to_string(shape[i]);
+            if (i < shape.size() - 1) {
+                s += ", ";
+            }
+        }
+        s += "]";
+        return s;
+    }
+
+    // 判断shape是否符合预期
+    void AssertShape(const std::vector<int>& expected, std::string_view caller) const {
+        if (shape != expected) {
+            throw std::runtime_error(
+                std::string(caller) + ": shape mismatch, expected " +
+                QuantizedTensor{QuantType::kF32, expected}.ShapeStringShort() +
+                ", got " + ShapeStringShort());
+        }
+    }
+
+    // 获取维数
+    int num_dims() const {
+        return static_cast<int>(shape.size());
+    }
+};
+
+// F32 Tensor 转为 QuantizedTensor
+QuantizedTensor ToQuantizedTensor(const Tensor& t);
+
+// QuantizedTensor 转为 F32 Tensor
+Tensor ToTensor(const QuantizedTensor& q);
+
+}   // mini_llama
+
+#endif  // INCLUDE_MINI_LLAMA_QUANTIZED_TENSOR_H_
