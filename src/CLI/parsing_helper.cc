@@ -9,6 +9,7 @@
 
 #include "mini_llama/model/loader.h"
 #include "mini_llama/runtime/request_context.h"
+#include "mini_llama/chat/prompt_builder.h"
 #include "mini_llama/gguf/gguf.h"
 #include "mini_llama/gguf/gguf_loader.h"
 #include "mini_llama/gguf/gguf_tokenizer.h"
@@ -153,6 +154,8 @@ LoadedModel LoadModelAndTokenizer(
                 return result;
             }
         }
+        // 加载chat template
+        result.chat_template = LoadChatTemplateFromGguf(model_path);
 
     } else {
         // 获取 JSON+BIN 格式的配置文件路径

@@ -19,10 +19,6 @@ namespace mini_llama {
 
 namespace {
 
-// max_seq_len 的临时上限：Qwen2.5 的 context_length 是 32768，
-// 直接按它分配 KV cache 约 805MB，先截到 2048，等 T4 实现 KV cache 时再放开。
-constexpr int64_t kMaxSeqLen = 2048;
-
 /**
  * 支持的模型架构。
  * 表里没有的架构直接拒绝，不做静默降级（否则 RoPE 用错也不报错）。
@@ -287,14 +283,13 @@ ModelConfig BuildConfig(const GgufReader& reader) {
     config.rms_norm_eps = static_cast<float>(
         RequirePositiveFloat(reader, key("attention.layer_norm_rms_epsilon")));
 
-    // max_seq_len -> context_length，先截到 kMaxSeqLen
+    // max_seq_len -> context_length
     const std::string context_key = key("context_length");
     const int64_t context_length = RequireInt(reader, context_key);
     if (context_length <= 0) {
         throw std::runtime_error("(BuildConfig) " + context_key +
                                  " out of range: " + std::to_string(context_length));
     }
-    // config.max_seq_len = static_cast<int>(std::min(context_length, kMaxSeqLen));
     config.max_seq_len = context_length;
 
     // vocab_size -> tokenizer.ggml.tokens 的数组长度
@@ -639,6 +634,7 @@ MiniLlamaModel LoadGgufModel(const std::string& gguf_path) {
     std::cout << "\n";
 
     model.loaded = true;
+    std::cout << "GGUF model loaded successfully from " << gguf_path << std::endl;
     return model;
 }
 

@@ -40,6 +40,11 @@ private:
     std::string BuildQwen2(const std::vector<ChatMessage>& messages) const;
 };
 
+/**
+ * 通过gguf文件加载chat template
+ */
+std::string LoadChatTemplateFromGguf(const std::string& gguf_path);
+
 }  // namespace mini_llama
 
 #endif  // INCLUDE_MINI_LLAMA_PROMPT_BUILDER_H_

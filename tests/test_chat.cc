@@ -191,8 +191,6 @@ static bool TestTerminalPrintUserPrompt() {
     return true;
 }
 
-namespace {
-
 std::string ChatSourcePath(const std::string& relative) {
     return std::string(MINI_LLAMA_SOURCE_DIR) + "/" + relative;
 }
@@ -293,8 +291,6 @@ static bool TestPromptBuilderGgufTemplateElseBranch() {
     MINI_LLAMA_ASSERT_TRUE(prompt.find("\\n") == std::string::npos);
     return true;
 }
-
-}  // namespace
 
 static bool TestTerminalPrintAssistantPrefix() {
     Terminal term;

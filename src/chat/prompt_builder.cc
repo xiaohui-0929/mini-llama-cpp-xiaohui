@@ -1021,4 +1021,36 @@ std::string PromptBuilder::BuildQwen2(const std::vector<ChatMessage>& messages) 
     return prompt;
 }
 
+std::string LoadChatTemplateFromGguf(const std::string& gguf_path) {
+    std::string result;
+    std::string error;
+    GgufReader reader;
+    if (!reader.Open(gguf_path, error)) {
+        // todo 后续reader应该整合为一次读取
+        return result;
+    }
+
+    auto get_string = [&reader](const std::string& key) -> const std::string* {
+        const GgufMetadataKV* kv = reader.GetMetadataByKey(key);
+        if (kv == nullptr || kv->value.value_type != GgufMetadataValueType::kgguf_string) {
+            return nullptr;
+        }
+        return &kv->value.string;
+    };
+
+    // 优先使用模型自带的 chat template
+    if (const std::string* tmpl = get_string("tokenizer.chat_template")) {
+        result = *tmpl;
+        return result;
+    }
+
+    // 回退：根据基本架构返回内置模板名
+    if (const std::string* arch = get_string("general.architecture")) {
+        if (*arch == "qwen2") {
+            return "qwen2";
+        }
+    }
+    return result;
+}
+
 }  // namespace mini_llama
