@@ -292,6 +292,40 @@ static bool TestPromptBuilderGgufTemplateElseBranch() {
     return true;
 }
 
+/**
+ * Jinja2 空白裁剪标记: {%- -%} 与 {{- -}} 应能正常解析并渲染
+ */
+static bool TestPromptBuilderJinjaTrimMarkers() {
+    PromptBuilder builder;
+    builder.SetChatTemplate(
+        "{%- for message in messages -%}"
+        "{{- '<|im_start|>' + message['role'] + '\n' + message['content'] -}}"
+        "{%- endfor -%}"
+        "{{- '<|im_start|>assistant\n' -}}");
+    std::string prompt = builder.Build({{"user", "Hello"}});
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("<|im_start|>user") != std::string::npos);
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("Hello") != std::string::npos);
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("<|im_start|>assistant") !=
+                           std::string::npos);
+    return true;
+}
+
+/**
+ * 畸形模板: 多余的endif / 未闭合的if、for 不应崩溃
+ */
+static bool TestPromptBuilderMalformedTemplateIsSafe() {
+    PromptBuilder builder;
+    builder.SetChatTemplate("{% endif %}{{ 'ok' }}");
+    MINI_LLAMA_ASSERT_TRUE(builder.Build({}) == "ok");
+
+    builder.SetChatTemplate("{% if missing %}bad");
+    MINI_LLAMA_ASSERT_TRUE(builder.Build({}).empty());
+
+    builder.SetChatTemplate("{% for message in messages %}bad");
+    MINI_LLAMA_ASSERT_TRUE(builder.Build({}).empty());
+    return true;
+}
+
 static bool TestTerminalPrintAssistantPrefix() {
     Terminal term;
     term.PrintAssistantPrefix();
@@ -370,6 +404,10 @@ static struct ChatTestRegistrar {
                     TestPromptBuilderGgufTemplateEmptyHistory);
         RegisterTest("prompt_builder_gguf_template_else_branch",
                     TestPromptBuilderGgufTemplateElseBranch);
+        RegisterTest("prompt_builder_jinja_trim_markers",
+                    TestPromptBuilderJinjaTrimMarkers);
+        RegisterTest("prompt_builder_malformed_template_is_safe",
+                    TestPromptBuilderMalformedTemplateIsSafe);
         RegisterTest("terminal_print_user_prompt", 
                     TestTerminalPrintUserPrompt);
         RegisterTest("terminal_print_assistant_prefix",

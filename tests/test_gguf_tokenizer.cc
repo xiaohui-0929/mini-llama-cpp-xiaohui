@@ -108,6 +108,91 @@ bool TestGgufTokenizerMissingFile() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Chat template tests
+// ---------------------------------------------------------------------------
+
+/**
+ * gguf 自带 tokenizer.chat_template：原样返回，并能驱动 PromptBuilder，
+ * 没有 system 消息时自动注入默认 system。
+ */
+bool TestChatTemplateFromGgufQwen2() {
+    const std::string tmpl = mini_llama::LoadChatTemplateFromGguf(
+        SourcePath("tests/data/gguf/chat_template_qwen2.gguf"));
+    MINI_LLAMA_ASSERT_TRUE(!tmpl.empty());
+    MINI_LLAMA_ASSERT_TRUE(tmpl.find("{% for message in messages %}") !=
+                           std::string::npos);
+
+    PromptBuilder builder;
+    builder.SetChatTemplate(tmpl);
+    const std::string prompt = builder.Build({{"user", "Hello"}});
+
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("<|im_start|>system") !=
+                           std::string::npos);
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("<|im_start|>user") !=
+                           std::string::npos);
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("Hello") != std::string::npos);
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("<|im_start|>assistant") !=
+                           std::string::npos);
+    return true;
+}
+
+/**
+ * 已有 system 消息时，使用自定义 system，不再注入默认 system。
+ */
+bool TestChatTemplateFromGgufKeepsSystemMessage() {
+    const std::string tmpl = mini_llama::LoadChatTemplateFromGguf(
+        SourcePath("tests/data/gguf/chat_template_qwen2.gguf"));
+
+    PromptBuilder builder;
+    builder.SetChatTemplate(tmpl);
+    const std::string prompt = builder.Build(
+        {{"system", "You are a coding assistant."},
+         {"user", "Write a hello world program."}});
+
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("coding assistant") !=
+                           std::string::npos);
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("You are a helpful assistant") ==
+                           std::string::npos);
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("<|im_start|>assistant") !=
+                           std::string::npos);
+    return true;
+}
+
+/**
+ * 没有 tokenizer.chat_template：qwen2 架构回退为内置模板名 "qwen2"，
+ * 其他架构返回空串。minimal.gguf 是 arch=qwen2 且没有模板。
+ */
+bool TestChatTemplateMissingUsesArchFallback() {
+    MINI_LLAMA_ASSERT_TRUE(
+        mini_llama::LoadChatTemplateFromGguf(
+            SourcePath("tests/data/gguf/minimal.gguf")) == "qwen2");
+    MINI_LLAMA_ASSERT_TRUE(
+        mini_llama::LoadChatTemplateFromGguf(SourcePath(
+            "tests/data/gguf/chat_template_llama_no_template.gguf"))
+            .empty());
+    return true;
+}
+
+/**
+ * tokenizer.chat_template 不是 string 类型：忽略，走架构回退。
+ */
+bool TestChatTemplateNonStringFallsBack() {
+    MINI_LLAMA_ASSERT_TRUE(
+        mini_llama::LoadChatTemplateFromGguf(
+            SourcePath("tests/data/gguf/chat_template_non_string.gguf")) ==
+        "qwen2");
+    return true;
+}
+
+bool TestChatTemplateMissingFile() {
+    MINI_LLAMA_ASSERT_TRUE(
+        mini_llama::LoadChatTemplateFromGguf(
+            SourcePath("tests/data/gguf/does_not_exist.gguf"))
+            .empty());
+    return true;
+}
+
 static struct GgufTokenizerTestRegistrar {
     GgufTokenizerTestRegistrar() {
         RegisterTest("gguf_tokenizer_real_model", TestGgufTokenizerRealModel);
@@ -115,6 +200,16 @@ static struct GgufTokenizerTestRegistrar {
                      TestGgufTokenizerMissingMetadata);
         RegisterTest("gguf_tokenizer_missing_file",
                      TestGgufTokenizerMissingFile);
+        RegisterTest("chat_template_from_gguf_qwen2",
+                     TestChatTemplateFromGgufQwen2);
+        RegisterTest("chat_template_from_gguf_keeps_system_message",
+                     TestChatTemplateFromGgufKeepsSystemMessage);
+        RegisterTest("chat_template_missing_uses_arch_fallback",
+                     TestChatTemplateMissingUsesArchFallback);
+        RegisterTest("chat_template_non_string_falls_back",
+                     TestChatTemplateNonStringFallsBack);
+        RegisterTest("chat_template_missing_file",
+                     TestChatTemplateMissingFile);
     }
 } gguf_tokenizer_test_registrar;
 

@@ -88,6 +88,71 @@ def build_duplicate_metadata(path):
         pad_to(f, 32)       # 补齐到 128
 
 
+
+QWEN2_CHAT_TEMPLATE = (
+    "{% for message in messages %}"
+    "{% if loop.first and messages[0]['role'] != 'system' %}"
+    "{{ '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n' }}"
+    "{% endif %}"
+    "{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+)
+
+
+def kv_string(f, key, value):
+    gguf_string(f, key)
+    u32(f, 8)               # value type = string
+    gguf_string(f, value)
+
+
+def kv_u32(f, key, value):
+    gguf_string(f, key)
+    u32(f, 4)               # value type = uint32
+    u32(f, value)
+
+
+def build_chat_template_qwen2(path):
+    # arch=qwen2 且自带 tokenizer.chat_template：应返回模板原文
+    with open(path, "wb") as f:
+        f.write(b"GGUF")
+        u32(f, 3)
+        u64(f, 0)           # tensor_count
+        u64(f, 2)           # kv_count
+
+        kv_string(f, "general.architecture", "qwen2")
+        kv_string(f, "tokenizer.chat_template", QWEN2_CHAT_TEMPLATE)
+
+        pad_to(f, 32)
+
+
+def build_chat_template_llama_no_template(path):
+    # arch=llama 且没有模板：没有内置回退，应返回空串
+    with open(path, "wb") as f:
+        f.write(b"GGUF")
+        u32(f, 3)
+        u64(f, 0)           # tensor_count
+        u64(f, 1)           # kv_count
+
+        kv_string(f, "general.architecture", "llama")
+
+        pad_to(f, 32)
+
+
+def build_chat_template_non_string(path):
+    # tokenizer.chat_template 类型是 uint32（不是 string）：应忽略它，回退到 arch=qwen2
+    with open(path, "wb") as f:
+        f.write(b"GGUF")
+        u32(f, 3)
+        u64(f, 0)           # tensor_count
+        u64(f, 2)           # kv_count
+
+        kv_string(f, "general.architecture", "qwen2")
+        kv_u32(f, "tokenizer.chat_template", 123)
+
+        pad_to(f, 32)
+
+
 def write_patched(source, target_name, offset, data):
     content = bytearray(source.read_bytes())
     content[offset:offset + len(data)] = data
@@ -139,6 +204,10 @@ if __name__ == "__main__":
     build_minimal(minimal)
     build_nested_array(OUT_DIR / "nested_array.gguf")
     build_duplicate_metadata(OUT_DIR / "duplicate_metadata.gguf")
+    build_chat_template_qwen2(OUT_DIR / "chat_template_qwen2.gguf")
+    build_chat_template_llama_no_template(
+        OUT_DIR / "chat_template_llama_no_template.gguf")
+    build_chat_template_non_string(OUT_DIR / "chat_template_non_string.gguf")
 
     build_bad_magic(minimal)
     build_bad_version(minimal)
