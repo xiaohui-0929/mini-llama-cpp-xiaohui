@@ -64,6 +64,7 @@ set(MINI_LLAMA_CORE_SOURCES
     src/gguf/gguf_loader.cc
     src/gguf/gguf_tokenizer.cc
     src/quant/quantized_tensor.cc
+    src/quant/quant.cc
 )
 
 # --- Main executable ---
