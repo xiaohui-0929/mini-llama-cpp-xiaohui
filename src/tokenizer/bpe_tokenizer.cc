@@ -89,18 +89,33 @@ static CharClass ClassifyAt(const std::string& s, size_t pos, size_t& len) {
 }
 
 // s[pos] == '\'' 时, 返回缩写 ('s 't 're 've 'm 'll 'd) 的总长度, 不匹配返回 0
-static size_t MatchContraction(const std::string& s, size_t pos) {
+// ignore_case 为 true 时缩写部分大小写不敏感 (Qwen2)
+static size_t MatchContraction(const std::string& s, size_t pos, bool ignore_case = false) {
     static const char* const kSuffixes[] = {"s", "t", "re", "ve", "m", "ll", "d"};
     for (const char* suffix : kSuffixes) {
         size_t n = std::strlen(suffix);
-        if (s.compare(pos + 1, n, suffix) == 0 && pos + 1 + n <= s.size()) {
+        if (pos + 1 + n > s.size()) {
+            continue;
+        }
+        bool ok = true;
+        for (size_t k = 0; k < n; ++k) {
+            int c = static_cast<unsigned char>(s[pos + 1 + k]);
+            if (ignore_case) {
+                c = std::tolower(c);
+            }
+            if (c != suffix[k]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
             return n + 1;
         }
     }
     return 0;
 }
 
-static std::vector<std::string> PreTokenize(const std::string& s) {
+static std::vector<std::string> PreTokenizeGpt2(const std::string& s) {
     std::vector<std::string> pieces;
     const size_t n = s.size();
     size_t i = 0;
@@ -159,6 +174,140 @@ static std::vector<std::string> PreTokenize(const std::string& s) {
         i = end;
     }
     return pieces;
+}
+
+/**
+ * Qwen2/2.5 预切分
+ *
+ * 复现正则:
+ *   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|
+ *    ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+ * 字符分类与 GPT-2 版本相同 (简化版, 见上)。
+ */
+static bool IsNewline(char c) { return c == '\r' || c == '\n'; }
+
+static std::vector<std::string> PreTokenizeQwen2(const std::string& s) {
+    std::vector<std::string> pieces;
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        size_t len = 0;
+        CharClass cls = ClassifyAt(s, i, len);
+
+        // 1. 缩写 (大小写不敏感)
+        if (s[i] == '\'') {
+            size_t m = MatchContraction(s, i, true);
+            if (m > 0) {
+                pieces.push_back(s.substr(i, m));
+                i += m;
+                continue;
+            }
+        }
+
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+        {
+            size_t p = i;
+            bool ok = false;
+            if (cls == CharClass::kLetter) {
+                ok = true;
+            } else if (cls != CharClass::kNumber && !IsNewline(s[i]) && i + len < n) {
+                size_t l2 = 0;
+                if (ClassifyAt(s, i + len, l2) == CharClass::kLetter) {
+                    p = i + len;
+                    ok = true;
+                }
+            }
+            if (ok) {
+                size_t l = 0;
+                ClassifyAt(s, p, l);
+                p += l;
+                while (p < n) {
+                    size_t l3 = 0;
+                    if (ClassifyAt(s, p, l3) != CharClass::kLetter) {
+                        break;
+                    }
+                    p += l3;
+                }
+                pieces.push_back(s.substr(i, p - i));
+                i = p;
+                continue;
+            }
+        }
+
+        // 3. \p{N}: 数字逐个切分
+        if (cls == CharClass::kNumber) {
+            pieces.push_back(s.substr(i, len));
+            i += len;
+            continue;
+        }
+
+        // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
+        {
+            size_t p = i;
+            if (s[i] == ' ' && i + 1 < n) {
+                size_t l = 0;
+                if (ClassifyAt(s, i + 1, l) == CharClass::kOther) {
+                    p = i + 1;
+                }
+            }
+            size_t l = 0;
+            if (ClassifyAt(s, p, l) == CharClass::kOther) {
+                p += l;
+                while (p < n) {
+                    size_t l4 = 0;
+                    if (ClassifyAt(s, p, l4) != CharClass::kOther) {
+                        break;
+                    }
+                    p += l4;
+                }
+                while (p < n && IsNewline(s[p])) {
+                    ++p;
+                }
+                pieces.push_back(s.substr(i, p - i));
+                i = p;
+                continue;
+            }
+        }
+
+        // 此处 s[i] 必为空白。找出整段空白 [i, j)
+        size_t j = i;
+        while (j < n) {
+            size_t l = 0;
+            if (ClassifyAt(s, j, l) != CharClass::kSpace) {
+                break;
+            }
+            j += l;
+        }
+
+        // 5. \s*[\r\n]+: 取到空白段内最后一个换行为止
+        size_t last_nl = std::string::npos;
+        for (size_t k = i; k < j; ++k) {
+            if (IsNewline(s[k])) {
+                last_nl = k;
+            }
+        }
+        if (last_nl != std::string::npos) {
+            pieces.push_back(s.substr(i, last_nl + 1 - i));
+            i = last_nl + 1;
+            continue;
+        }
+
+        // 6~7. \s+(?!\S) | \s+: 后面还有非空白时, 留最后一个空白给下一个 piece
+        size_t end = (j < n && j - i > 1) ? j - 1 : j;
+        pieces.push_back(s.substr(i, end - i));
+        i = end;
+    }
+    return pieces;
+}
+
+static std::vector<std::string> PreTokenize(const std::string& s, PreTokenizerType type) {
+    switch (type) {
+        case PreTokenizerType::kQwen2:
+            return PreTokenizeQwen2(s);
+        case PreTokenizerType::kGpt2:
+        default:
+            return PreTokenizeGpt2(s);
+    }
 }
 
 /**
@@ -483,7 +632,8 @@ bool BpeTokenizer::Load(const std::string& vocab_path,
 bool BpeTokenizer::LoadFromData(const std::vector<std::string>& vocab, 
                                 const std::vector<std::string>& merge,
                                 const std::vector<int32_t>& token_type,
-                                int bos_id, int eos_id, int unk_id) {
+                                int bos_id, int eos_id, int unk_id,
+                                PreTokenizerType pre_type) {
     
     if (vocab.empty()) {
         std::cerr << "(LoadFromData) vocab is empty" << std::endl;
@@ -511,6 +661,7 @@ bool BpeTokenizer::LoadFromData(const std::vector<std::string>& vocab,
     }
 
     // 重置状态
+    pre_type_ = pre_type;
     vocab_.clear();
     id_to_token_.clear();
     merge_ranks_.clear();
@@ -670,7 +821,7 @@ std::vector<int> BpeTokenizer::Encode(const std::string& text) const {
         pos = end;
 
         // 预切分后, 每个 piece 独立做 BPE, 合并不会跨越 piece 边界
-        for (const std::string& piece : PreTokenize(segment)) {
+        for (const std::string& piece : PreTokenize(segment, pre_type_)) {
             EncodePiece(piece, result);
         }
     }

@@ -1,5 +1,7 @@
 #include "mini_llama/gguf/gguf_tokenizer.h"
 
+#include <iostream>
+
 #include "mini_llama/gguf/gguf.h"
 #include "mini_llama/tokenizer/tokenizer.h"
 
@@ -115,6 +117,34 @@ bool ReadIntScalar(const GgufReader& r, const std::string& key,
     return true;
 }
 
+// 读取可选的字符串标量, 缺失时 out 置空
+bool ReadStringScalar(const GgufReader& r, const std::string& key,
+                      std::string& out, std::string& err) {
+    out.clear();
+    const GgufMetadataKV* metadataKV = r.GetMetadataByKey(key);
+    if (metadataKV == nullptr) {
+        return true;
+    }
+    if (metadataKV->value.value_type != GgufMetadataValueType::kgguf_string) {
+        err = "(CreateGgufTokenizer) metadata type error: " + key;
+        return false;
+    }
+    out = metadataKV->value.string;
+    return true;
+}
+
+// tokenizer.ggml.pre -> 预分词规则; 未知取值打印警告并回退到 GPT-2
+PreTokenizerType ParsePreTokenizerType(const std::string& pre) {
+    if (pre == "qwen2") {
+        return PreTokenizerType::kQwen2;
+    }
+    if (!pre.empty() && pre != "default" && pre != "gpt-2") {
+        std::cerr << "(CreateGgufTokenizer) warning: unsupported tokenizer.ggml.pre '"
+                  << pre << "', fallback to gpt-2 pre-tokenizer" << std::endl;
+    }
+    return PreTokenizerType::kGpt2;
+}
+
 }   // namespace
 
 std::unique_ptr<ITokenizer> CreateGgufTokenizer(const std::string& gguf_path, std::string& error) {
@@ -168,12 +198,18 @@ std::unique_ptr<ITokenizer> CreateGgufTokenizer(const GgufReader& reader, std::s
     if (!ReadIntScalar(reader, "tokenizer.ggml.eos_token_id", eos_id, false, error)) {
         return nullptr;
     }
-    if (!ReadIntScalar(reader, "tokenizer.ggml.unk_token_id", unk_id, false, error)) {
+    if (!ReadIntScalar(reader, "tokenizer.ggml.unknown_token_id", unk_id, false, error)) {
+        return nullptr;
+    }
+    // 获取预切分类型
+    std::string pre;
+    if (!ReadStringScalar(reader, "tokenizer.ggml.pre", pre, error)) {
         return nullptr;
     }
 
     auto tok = std::make_unique<BpeTokenizer>();
-    if (!tok->LoadFromData(vocab, merge, token_type, bos_id, eos_id, unk_id)) {
+    if (!tok->LoadFromData(vocab, merge, token_type, bos_id, eos_id, unk_id,
+                           ParsePreTokenizerType(pre))) {
         error = "(CreateGgufTokenizer) fail to load from gguf data";
         return nullptr;
     }

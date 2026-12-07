@@ -97,6 +97,13 @@ private:
 };
 
 /**
+ * 预分词规则类型 (对应 gguf 的 tokenizer.ggml.pre)
+ *   kGpt2 : GPT-2 正则 (默认)
+ *   kQwen2: Qwen2/2.5 正则 (数字逐个切分、缩写大小写不敏感等)
+ */
+enum class PreTokenizerType { kGpt2, kQwen2 };
+
+/**
  * BPE分词器 (GPT-2 style)
  */
 class BpeTokenizer : public ITokenizer {
@@ -113,11 +120,13 @@ public:
     /*
     * 统一的 BpeTokenizer 数据创建接口
     * unk_id 是可选项 置为默认 -1
+    * pre_type 是预分词规则 默认 GPT-2
     */
     bool LoadFromData(const std::vector<std::string>& vocab, 
                       const std::vector<std::string>& merge,
                       const std::vector<int32_t>& token_type,
-                      int bos_id, int eos_id, int unk_id = -1);
+                      int bos_id, int eos_id, int unk_id = -1,
+                      PreTokenizerType pre_type = PreTokenizerType::kGpt2);
     
     std::vector<int> Encode(const std::string& text) const override;
     std::string DecodeToken(int token) const override;
@@ -137,6 +146,7 @@ private:
     int bos_id_ = -1;
     int eos_id_ = -1;
     int unk_id_ = -1;
+    PreTokenizerType pre_type_ = PreTokenizerType::kGpt2;
 
     std::vector<std::pair<std::string, int>> special_tokens_;
 
