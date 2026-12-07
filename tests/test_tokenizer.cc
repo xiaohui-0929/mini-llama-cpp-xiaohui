@@ -355,6 +355,30 @@ static bool TestBpePreTokenizeRespectsWordBoundary() {
 /**
  * Factory
  */
+static bool TestBpePreTokenizeQwen2SplitsDigits() {
+    const std::vector<std::string> vocab = {"1", "2", "3", "12", "123"};
+    const std::vector<std::string> merges = {"1 2", "12 3"};
+
+    // GPT-2 规则: 连续数字是一个 piece, 可以合并成 "123"(4)
+    BpeTokenizer gpt2;
+    MINI_LLAMA_ASSERT_TRUE(gpt2.LoadFromData(vocab, merges, {}, -1, -1, -1,
+                                             mini_llama::PreTokenizerType::kGpt2));
+    std::vector<int> ids = gpt2.Encode("123");
+    MINI_LLAMA_ASSERT_EQ(ids.size(), 1u);
+    MINI_LLAMA_ASSERT_EQ(ids[0], 4);
+
+    // Qwen2 规则: 数字逐个切分, 不会合并
+    BpeTokenizer qwen2;
+    MINI_LLAMA_ASSERT_TRUE(qwen2.LoadFromData(vocab, merges, {}, -1, -1, -1,
+                                              mini_llama::PreTokenizerType::kQwen2));
+    ids = qwen2.Encode("123");
+    MINI_LLAMA_ASSERT_EQ(ids.size(), 3u);
+    MINI_LLAMA_ASSERT_EQ(ids[0], 0);
+    MINI_LLAMA_ASSERT_EQ(ids[1], 1);
+    MINI_LLAMA_ASSERT_EQ(ids[2], 2);
+    return true;
+}
+
 static bool TestFactoryUsesJsonWhenExists() {
     auto tok = CreateTokenizer(TestDataPath("models/tiny/vocab.json"));
     MINI_LLAMA_ASSERT_TRUE(tok != nullptr);
@@ -410,6 +434,8 @@ static struct TokenizerTestRegistrar {
                     TestBpeEncodeDecodeAndSpecialToken);
         RegisterTest("bpe_pretokenize_respects_word_boundary",
                     TestBpePreTokenizeRespectsWordBoundary);
+        RegisterTest("bpe_pretokenize_qwen2_splits_digits",
+                    TestBpePreTokenizeQwen2SplitsDigits);
         RegisterTest("factory_uses_json_when_exists",
                     TestFactoryUsesJsonWhenExists);
         RegisterTest("factory_falls_back_to_ascii", 

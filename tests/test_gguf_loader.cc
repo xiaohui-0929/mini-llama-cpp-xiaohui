@@ -1,0 +1,209 @@
+#include <cmath>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "test_main.h"
+#include "test_names.h"
+#include "mini_llama/gguf/gguf_loader.h"
+
+#ifndef MINI_LLAMA_SOURCE_DIR
+#define MINI_LLAMA_SOURCE_DIR "."
+#endif
+
+namespace {
+
+std::string SourcePath(const std::string& relative) {
+    return std::string(MINI_LLAMA_SOURCE_DIR) + "/" + relative;
+}
+
+/**
+ * tiny_model.gguf：2 层、vocab=128、dim=32 的合成 Qwen2 模型。
+ * 不依赖 1GB 真实模型，用于干净环境/CI 的正向回归。
+ */
+bool TestGgufLoaderTinyFixture() {
+    MiniLlamaModel model = mini_llama::LoadGgufModel(
+        SourcePath("tests/data/gguf/tiny_model.gguf"));
+    MINI_LLAMA_ASSERT_TRUE(model.loaded);
+    MINI_LLAMA_ASSERT_TRUE(model.load_error.empty());
+
+    MINI_LLAMA_ASSERT_EQ(model.config.vocab_size, 128);
+    MINI_LLAMA_ASSERT_EQ(model.config.dim, 32);
+    MINI_LLAMA_ASSERT_EQ(model.config.hidden_dim, 86);
+    MINI_LLAMA_ASSERT_EQ(model.config.n_layers, 2);
+    MINI_LLAMA_ASSERT_EQ(model.config.n_heads, 4);
+    MINI_LLAMA_ASSERT_EQ(model.config.n_kv_heads, 4);
+    MINI_LLAMA_ASSERT_EQ(model.config.head_dim, 8);
+    MINI_LLAMA_ASSERT_EQ(model.config.max_seq_len, 128);
+    MINI_LLAMA_ASSERT_NEAR(model.config.rope_theta, 10000.0f, 1.0f);
+    MINI_LLAMA_ASSERT_NEAR(model.config.rms_norm_eps, 1e-5f, 1e-7f);
+    MINI_LLAMA_ASSERT_TRUE(model.config.rope_type == RopeType::kNeoX);
+
+    MINI_LLAMA_ASSERT_TRUE(model.token_embedding.shape ==
+                           std::vector<int>({128, 32}));
+    MINI_LLAMA_ASSERT_TRUE(model.final_norm.shape == std::vector<int>({32}));
+    MINI_LLAMA_ASSERT_TRUE(model.lm_head.shape == std::vector<int>({128, 32}));
+    // tiny fixture 没有 output.weight，lm_head 应与 token_embedding 共享数据
+    MINI_LLAMA_ASSERT_TRUE(model.lm_head.data == model.token_embedding.data);
+
+    MINI_LLAMA_ASSERT_EQ(model.layers.size(), static_cast<size_t>(2));
+    const auto& lw = model.layers[0];
+    MINI_LLAMA_ASSERT_TRUE(lw.attention_norm.shape == std::vector<int>({32}));
+    MINI_LLAMA_ASSERT_TRUE(lw.wq.shape == std::vector<int>({32, 32}));
+    MINI_LLAMA_ASSERT_TRUE(lw.wk.shape == std::vector<int>({32, 32}));
+    MINI_LLAMA_ASSERT_TRUE(lw.wv.shape == std::vector<int>({32, 32}));
+    MINI_LLAMA_ASSERT_TRUE(lw.wo.shape == std::vector<int>({32, 32}));
+    MINI_LLAMA_ASSERT_TRUE(lw.ffn_norm.shape == std::vector<int>({32}));
+    MINI_LLAMA_ASSERT_TRUE(lw.w_gate.shape == std::vector<int>({86, 32}));
+    MINI_LLAMA_ASSERT_TRUE(lw.w_up.shape == std::vector<int>({86, 32}));
+    MINI_LLAMA_ASSERT_TRUE(lw.w_down.shape == std::vector<int>({32, 86}));
+
+    // tiny fixture 不带 bias；空 Tensor 应被接受
+    MINI_LLAMA_ASSERT_TRUE(lw.bq.data.empty());
+    MINI_LLAMA_ASSERT_TRUE(lw.bk.data.empty());
+    MINI_LLAMA_ASSERT_TRUE(lw.bv.data.empty());
+
+    return true;
+}
+
+/**
+ * 加载 tiny fixture 后必须能进入 forward，而不是“只加载成功”。
+ */
+bool TestGgufLoaderTinyFixtureForward() {
+    MiniLlamaModel model = mini_llama::LoadGgufModel(
+        SourcePath("tests/data/gguf/tiny_model.gguf"));
+    MINI_LLAMA_ASSERT_TRUE(model.loaded);
+
+    MiniLlamaContext ctx(&model);
+    ctx.pos = 0;
+    Tensor logits = ForwardToken(ctx, model, 1);
+    MINI_LLAMA_ASSERT_TRUE(logits.shape == std::vector<int>({128}));
+    MINI_LLAMA_ASSERT_EQ(logits.data.size(), static_cast<size_t>(128));
+    for (float v : logits.data) {
+        MINI_LLAMA_ASSERT_TRUE(std::isfinite(v));
+    }
+    return true;
+}
+
+/**
+ * 真实 Qwen2.5 f16 GGUF：验证 config 映射和 24 层权重的 shape。
+ * 本地没有大模型文件时跳过，避免 CI/其他机器失败。
+ */
+bool TestGgufLoaderRealModel() {
+    const std::string path =
+        SourcePath("models/qwen2.5-0.5b/Qwen2.5-0.5B-Instruct-f16.gguf");
+    if (!std::filesystem::exists(path)) {
+        return true;  // skip
+    }
+
+    MiniLlamaModel model = mini_llama::LoadGgufModel(path);
+    MINI_LLAMA_ASSERT_TRUE(model.loaded);
+    MINI_LLAMA_ASSERT_TRUE(model.load_error.empty());
+
+    // config 映射
+    MINI_LLAMA_ASSERT_EQ(model.config.vocab_size, 151936);
+    MINI_LLAMA_ASSERT_EQ(model.config.dim, 896);
+    MINI_LLAMA_ASSERT_EQ(model.config.hidden_dim, 4864);
+    MINI_LLAMA_ASSERT_EQ(model.config.n_layers, 24);
+    MINI_LLAMA_ASSERT_EQ(model.config.n_heads, 14);
+    MINI_LLAMA_ASSERT_EQ(model.config.n_kv_heads, 2);
+    MINI_LLAMA_ASSERT_EQ(model.config.head_dim, 64);
+    MINI_LLAMA_ASSERT_EQ(model.config.max_seq_len, 32768);
+    MINI_LLAMA_ASSERT_NEAR(model.config.rope_theta, 1e6f, 1.0f);
+    MINI_LLAMA_ASSERT_NEAR(model.config.rms_norm_eps, 1e-6f, 1e-7f);
+    MINI_LLAMA_ASSERT_TRUE(model.config.rope_type == RopeType::kNeoX);
+
+    // embedding / final_norm / lm_head
+    MINI_LLAMA_ASSERT_TRUE(model.token_embedding.shape ==
+                           std::vector<int>({151936, 896}));
+    MINI_LLAMA_ASSERT_EQ(model.token_embedding.data.size(),
+                         static_cast<size_t>(151936) * 896);
+    MINI_LLAMA_ASSERT_TRUE(model.final_norm.shape == std::vector<int>({896}));
+    MINI_LLAMA_ASSERT_TRUE(model.lm_head.shape ==
+                           std::vector<int>({151936, 896}));
+    MINI_LLAMA_ASSERT_EQ(model.lm_head.data.size(),
+                         model.token_embedding.data.size());
+
+    // 24 层，抽查第 0 层的 shape 和 bias
+    MINI_LLAMA_ASSERT_EQ(model.layers.size(), static_cast<size_t>(24));
+    const auto& lw = model.layers[0];
+    MINI_LLAMA_ASSERT_TRUE(lw.attention_norm.shape ==
+                           std::vector<int>({896}));
+    MINI_LLAMA_ASSERT_TRUE(lw.wq.shape == std::vector<int>({896, 896}));
+    MINI_LLAMA_ASSERT_TRUE(lw.wk.shape == std::vector<int>({128, 896}));
+    MINI_LLAMA_ASSERT_TRUE(lw.wv.shape == std::vector<int>({128, 896}));
+    MINI_LLAMA_ASSERT_TRUE(lw.wo.shape == std::vector<int>({896, 896}));
+    MINI_LLAMA_ASSERT_TRUE(lw.ffn_norm.shape == std::vector<int>({896}));
+    MINI_LLAMA_ASSERT_TRUE(lw.w_gate.shape ==
+                           std::vector<int>({4864, 896}));
+    MINI_LLAMA_ASSERT_TRUE(lw.w_up.shape == std::vector<int>({4864, 896}));
+    MINI_LLAMA_ASSERT_TRUE(lw.w_down.shape ==
+                           std::vector<int>({896, 4864}));
+
+    // Qwen2.5 的 q/k/v 有 bias
+    MINI_LLAMA_ASSERT_EQ(lw.bq.data.size(), static_cast<size_t>(896));
+    MINI_LLAMA_ASSERT_EQ(lw.bk.data.size(), static_cast<size_t>(128));
+    MINI_LLAMA_ASSERT_EQ(lw.bv.data.size(), static_cast<size_t>(128));
+
+    return true;
+}
+
+/**
+ * 文件不存在：LoadGgufModel 应返回 loaded=false，并给出错误。
+ */
+bool TestGgufLoaderMissingFile() {
+    MiniLlamaModel model = mini_llama::LoadGgufModel(
+        SourcePath("tests/data/gguf/does_not_exist.gguf"));
+    MINI_LLAMA_ASSERT_TRUE(!model.loaded);
+    MINI_LLAMA_ASSERT_TRUE(!model.load_error.empty());
+    return true;
+}
+
+/**
+ * 非 GGUF 文件（JSON）：magic 不对，应失败。
+ */
+bool TestGgufLoaderInvalidFile() {
+    MiniLlamaModel model =
+        mini_llama::LoadGgufModel(SourcePath("models/tiny/model.json"));
+    MINI_LLAMA_ASSERT_TRUE(!model.loaded);
+    MINI_LLAMA_ASSERT_TRUE(!model.load_error.empty());
+    return true;
+}
+
+/**
+ * bad_magic.gguf：GGUF 解析阶段失败。
+ */
+bool TestGgufLoaderRejectsBadMagic() {
+    MiniLlamaModel model = mini_llama::LoadGgufModel(
+        SourcePath("tests/data/gguf/bad_magic.gguf"));
+    MINI_LLAMA_ASSERT_TRUE(!model.loaded);
+    MINI_LLAMA_ASSERT_TRUE(!model.load_error.empty());
+    return true;
+}
+
+/**
+ * minimal.gguf 只有 general.*，缺少 qwen2.* 配置，BuildConfig 应失败。
+ */
+bool TestGgufLoaderRejectsIncompleteConfig() {
+    MiniLlamaModel model = mini_llama::LoadGgufModel(
+        SourcePath("tests/data/gguf/minimal.gguf"));
+    MINI_LLAMA_ASSERT_TRUE(!model.loaded);
+    MINI_LLAMA_ASSERT_TRUE(!model.load_error.empty());
+    return true;
+}
+
+static struct GgufLoaderTestRegistrar {
+    GgufLoaderTestRegistrar() {
+        RegisterTest("gguf_loader_tiny_fixture", TestGgufLoaderTinyFixture);
+        RegisterTest("gguf_loader_tiny_fixture_forward",
+                     TestGgufLoaderTinyFixtureForward);
+        RegisterTest("gguf_loader_real_model", TestGgufLoaderRealModel);
+        RegisterTest("gguf_loader_missing_file", TestGgufLoaderMissingFile);
+        RegisterTest("gguf_loader_invalid_file", TestGgufLoaderInvalidFile);
+        RegisterTest("gguf_loader_bad_magic", TestGgufLoaderRejectsBadMagic);
+        RegisterTest("gguf_loader_incomplete_config",
+                     TestGgufLoaderRejectsIncompleteConfig);
+    }
+} gguf_loader_test_registrar;
+
+}  // namespace

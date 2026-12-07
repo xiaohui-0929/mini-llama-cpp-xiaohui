@@ -1,5 +1,13 @@
+#include <fstream>
+#include <sstream>
+#include <string>
+
 #include "test_main.h"
 #include "test_names.h"
+
+#ifndef MINI_LLAMA_SOURCE_DIR
+#define MINI_LLAMA_SOURCE_DIR "."
+#endif
 
 /**
  * 检查ChatMessage的构造
@@ -183,6 +191,141 @@ static bool TestTerminalPrintUserPrompt() {
     return true;
 }
 
+std::string ChatSourcePath(const std::string& relative) {
+    return std::string(MINI_LLAMA_SOURCE_DIR) + "/" + relative;
+}
+
+/**
+ * 读取 gguf 内 tokenizer.chat_template 原文(落盘为fixture)
+ * 期望值由 python jinja2 渲染同一份模板得到
+ */
+std::string LoadQwenFixtureTemplate() {
+    std::ifstream f(ChatSourcePath("tests/data/chat/qwen2_chat_template.txt"));
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+/**
+ * 单轮 user: 应输出默认system + user + 末尾assistant前缀
+ */
+static bool TestPromptBuilderGgufTemplateSingleTurn() {
+    PromptBuilder builder;
+    builder.SetChatTemplate(LoadQwenFixtureTemplate());
+    std::string prompt = builder.Build({{"user", "你好"}});
+    MINI_LLAMA_ASSERT_TRUE(prompt ==
+                           "<|im_start|>system\n"
+                           "You are Qwen, created by Alibaba Cloud. You are a "
+                           "helpful assistant.<|im_end|>\n"
+                           "<|im_start|>user\n"
+                           "你好<|im_end|>\n"
+                           "<|im_start|>assistant\n");
+    return true;
+}
+
+/**
+ * 显式 system: 应替换默认system 且不重复输出
+ */
+static bool TestPromptBuilderGgufTemplateWithSystem() {
+    PromptBuilder builder;
+    builder.SetChatTemplate(LoadQwenFixtureTemplate());
+    std::string prompt = builder.Build({{"system", "Be concise."},
+                                        {"user", "hi"}});
+    MINI_LLAMA_ASSERT_TRUE(prompt ==
+                           "<|im_start|>system\n"
+                           "Be concise.<|im_end|>\n"
+                           "<|im_start|>user\n"
+                           "hi<|im_end|>\n"
+                           "<|im_start|>assistant\n");
+    return true;
+}
+
+/**
+ * 多轮: 历史system/user/assistant应逐条输出 且末尾带assistant前缀
+ */
+static bool TestPromptBuilderGgufTemplateMultiTurn() {
+    PromptBuilder builder;
+    builder.SetChatTemplate(LoadQwenFixtureTemplate());
+    std::string prompt = builder.Build({{"user", "hi"},
+                                        {"assistant", "Hello!"},
+                                        {"user", "bye"}});
+    MINI_LLAMA_ASSERT_TRUE(prompt ==
+                           "<|im_start|>system\n"
+                           "You are Qwen, created by Alibaba Cloud. You are a "
+                           "helpful assistant.<|im_end|>\n"
+                           "<|im_start|>user\n"
+                           "hi<|im_end|>\n"
+                           "<|im_start|>assistant\n"
+                           "Hello!<|im_end|>\n"
+                           "<|im_start|>user\n"
+                           "bye<|im_end|>\n"
+                           "<|im_start|>assistant\n");
+    return true;
+}
+
+/**
+ * 空历史: messages为空时 for循环不执行 仍应输出默认system与assistant前缀
+ */
+static bool TestPromptBuilderGgufTemplateEmptyHistory() {
+    PromptBuilder builder;
+    builder.SetChatTemplate(LoadQwenFixtureTemplate());
+    std::string prompt = builder.Build({});
+    MINI_LLAMA_ASSERT_TRUE(prompt ==
+                           "<|im_start|>system\n"
+                           "You are Qwen, created by Alibaba Cloud. You are a "
+                           "helpful assistant.<|im_end|>\n"
+                           "<|im_start|>assistant\n");
+    return true;
+}
+
+/**
+ * 乱序首条消息: messages[0]非system时走else分支 输出默认system
+ */
+static bool TestPromptBuilderGgufTemplateElseBranch() {
+    PromptBuilder builder;
+    builder.SetChatTemplate(LoadQwenFixtureTemplate());
+    std::string prompt = builder.Build({{"user", "hi"}});
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("You are Qwen, created by Alibaba Cloud.") !=
+                           std::string::npos);
+    // 不应出现字面反斜杠n
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("\\n") == std::string::npos);
+    return true;
+}
+
+/**
+ * Jinja2 空白裁剪标记: {%- -%} 与 {{- -}} 应能正常解析并渲染
+ */
+static bool TestPromptBuilderJinjaTrimMarkers() {
+    PromptBuilder builder;
+    builder.SetChatTemplate(
+        "{%- for message in messages -%}"
+        "{{- '<|im_start|>' + message['role'] + '\n' + message['content'] -}}"
+        "{%- endfor -%}"
+        "{{- '<|im_start|>assistant\n' -}}");
+    std::string prompt = builder.Build({{"user", "Hello"}});
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("<|im_start|>user") != std::string::npos);
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("Hello") != std::string::npos);
+    MINI_LLAMA_ASSERT_TRUE(prompt.find("<|im_start|>assistant") !=
+                           std::string::npos);
+    return true;
+}
+
+/**
+ * 畸形模板: 多余的endif / 未闭合的if、for 不应崩溃
+ */
+static bool TestPromptBuilderMalformedTemplateIsSafe() {
+    PromptBuilder builder;
+    builder.SetChatTemplate("{% endif %}{{ 'ok' }}");
+    MINI_LLAMA_ASSERT_TRUE(builder.Build({}) == "ok");
+
+    builder.SetChatTemplate("{% if missing %}bad");
+    MINI_LLAMA_ASSERT_TRUE(builder.Build({}).empty());
+
+    builder.SetChatTemplate("{% for message in messages %}bad");
+    MINI_LLAMA_ASSERT_TRUE(builder.Build({}).empty());
+    return true;
+}
+
 static bool TestTerminalPrintAssistantPrefix() {
     Terminal term;
     term.PrintAssistantPrefix();
@@ -251,6 +394,20 @@ static struct ChatTestRegistrar {
                     TestPromptBuilderQwen2TemplateInjectsSystemAndPrefix);
         RegisterTest("prompt_builder_qwen2_template_keeps_existing_system",
                     TestPromptBuilderQwen2TemplateKeepsExistingSystem);
+        RegisterTest("prompt_builder_gguf_template_single_turn",
+                    TestPromptBuilderGgufTemplateSingleTurn);
+        RegisterTest("prompt_builder_gguf_template_with_system",
+                    TestPromptBuilderGgufTemplateWithSystem);
+        RegisterTest("prompt_builder_gguf_template_multi_turn",
+                    TestPromptBuilderGgufTemplateMultiTurn);
+        RegisterTest("prompt_builder_gguf_template_empty_history",
+                    TestPromptBuilderGgufTemplateEmptyHistory);
+        RegisterTest("prompt_builder_gguf_template_else_branch",
+                    TestPromptBuilderGgufTemplateElseBranch);
+        RegisterTest("prompt_builder_jinja_trim_markers",
+                    TestPromptBuilderJinjaTrimMarkers);
+        RegisterTest("prompt_builder_malformed_template_is_safe",
+                    TestPromptBuilderMalformedTemplateIsSafe);
         RegisterTest("terminal_print_user_prompt", 
                     TestTerminalPrintUserPrompt);
         RegisterTest("terminal_print_assistant_prefix",
