@@ -3,6 +3,8 @@
 #include <cstring>
 #include <cmath>
 
+#include "mini_llama/tensor_and_Ops/ops.h"
+
 namespace mini_llama {
 
 namespace {
@@ -85,7 +87,7 @@ size_t CheckedNumel(const std::vector<int>& shape, const std::string_view caller
     size_t total = 1;
     for (size_t axis = 0; axis < shape.size(); ++axis) {
         int dim = shape[axis];
-        if (dim < 0) {
+        if (dim <= 0) {
             throw std::runtime_error(std::string(caller) + ": dimension at axis " +
                                std::to_string(axis) +
                                " must be positive, got " + std::to_string(dim));
@@ -211,6 +213,34 @@ Tensor DequantizeFromQ80(const std::vector<BlockQ80>& blocks,
     }
 
     return dst;
+}
+
+Tensor MatmulQ80(const std::vector<BlockQ80>& weight, 
+                 const Tensor& input,
+                 const std::vector<int>& weight_shape) {
+    auto weight_f32 = DequantizeFromQ80(weight, weight_shape);
+    return Matmul(weight_f32, input);
+    
+}
+
+float CompareMatmulError(const Tensor& weight, const Tensor& input) {
+    Tensor result_f32 = Matmul(weight, input);
+    auto weight_q80 = QuantizeToQ80(weight);
+    Tensor result_q80 = MatmulQ80(weight_q80, input, weight.shape);
+
+    if (result_f32.shape != result_q80.shape) {
+        throw std::runtime_error("(CompareMatmulError): shape mismatch");
+    }
+
+    float max_err = 0.0f;
+    for (size_t i = 0; i < result_f32.size(); ++i) {
+        float err = std::abs(result_f32.data[i] - result_q80.data[i]);
+        if (err > max_err) {
+            max_err = err;
+        }
+    }
+
+    return max_err;
 }
 
 }   // mini_llama

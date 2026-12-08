@@ -16,6 +16,16 @@ std::vector<BlockQ80> QuantizeToQ80(const Tensor& src);
 Tensor DequantizeFromQ80(const std::vector<BlockQ80>& blocks,
                          const std::vector<int>& shape);
 
+// 伪量化乘法
+// 仅用于测试用例里，检查 Q8_0 和 F32 相乘差异
+Tensor MatmulQ80(const std::vector<BlockQ80>& weight, 
+                 const Tensor& input,
+                 const std::vector<int>& weight_shape);
+
+// 比较相同输入下
+// Q8_0 和 F32 乘法运算后的最大误差
+float CompareMatmulError(const Tensor& weight, const Tensor& input);
+
 }   // mini_llame
 
 #endif  // INCLUDE_MINI_LLAMA_QUANT_H_

@@ -17,11 +17,17 @@
 #include "mini_llama/chat/prompt_builder.h"
 #include "mini_llama/chat/terminal.h"
 #include "mini_llama/gguf/gguf.h"
+#include "mini_llama/quant/quantized_tensor.h"
+#include "mini_llama/quant/quant.h"
+
+// constexpr
+using mini_llama::kQ80BlockSize;
 
 // enum class
 using mini_llama::RopeType;
 using mini_llama::GgufGgmlType;
 using mini_llama::GgufMetadataValueType;
+using mini_llama::QuantType;
 
 // struct
 using mini_llama::Tensor;
@@ -37,6 +43,8 @@ using mini_llama::GgufHeader;
 using mini_llama::GgufMetadataKV;
 using mini_llama::GgufMetadataValue;
 using mini_llama::GgufTensorInfo;
+using mini_llama::BlockQ80;
+using mini_llama::QuantizedTensor;
 
 // class
 using mini_llama::AsciiTokenizer;
@@ -78,5 +86,10 @@ using mini_llama::InspectModel;
 
 using mini_llama::ForwardToken;
 using mini_llama::ForwardBatch;
+
+using mini_llama::QuantizeToQ80;
+using mini_llama::DequantizeFromQ80;
+using mini_llama::MatmulQ80;
+using mini_llama::CompareMatmulError;
 
 #endif  // TESTS_TEST_NAMES_H_
