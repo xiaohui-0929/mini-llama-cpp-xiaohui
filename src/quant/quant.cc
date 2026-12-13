@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "mini_llama/tensor_and_Ops/ops.h"
+#include "mini_llama/tensor_and_Ops/thread_pool.h"
 
 namespace mini_llama {
 
@@ -100,6 +101,96 @@ size_t CheckedNumel(const std::vector<int>& shape, const std::string_view caller
         total *= dim_size;
     }
     return total;
+}
+
+// 模板函数
+template <typename BlockType, int kBlockSize>
+Tensor LinearQuantizedImpl(const Tensor& x,
+                           const std::vector<BlockType>& blocks,
+                           const std::vector<int>& weight_shape,
+                           float (*dequant_fn)(const BlockType&, int)) {
+    if (weight_shape.size() != 2) {
+        throw std::runtime_error("(linear_quantized): expected 2D weight shape");
+    }                       
+
+    int in_features;
+    int rows = 1;
+    bool is_one = false;
+    if (x.num_dims() == 1) {
+        in_features = x.shape[0];
+        is_one = true;
+    } else if (x.num_dims() == 2) {
+        in_features = x.shape[1];
+        rows = x.shape[0];
+    } else {
+        throw std::runtime_error(
+            "(linear_quantized): expected x shape [in_features] or [batch, "
+            "in_features], got " +
+            x.ShapeStringShort());
+    }
+
+    int out_features = weight_shape[0];
+    if (in_features != weight_shape[1]) {
+        throw std::runtime_error(
+            "(linear_quantized): dimension mismatch x=" + x.ShapeStringShort() +
+            " weight=" +
+            QuantizedTensor{QuantType::kF32, weight_shape, {}, {}}.ShapeStringShort());
+    }
+
+    // 校验block数量
+    int n_pre_row_block_num = (in_features + kBlockSize - 1) / kBlockSize;
+    size_t expected_block_num = static_cast<size_t>(out_features * n_pre_row_block_num);
+    if (expected_block_num != blocks.size()) {
+        throw std::runtime_error(
+            "linear_quantized: block count mismatch: expected " +
+            std::to_string(expected_block_num) + ", got " +
+            std::to_string(blocks.size()));
+    }
+
+    Tensor result(is_one ? std::vector<int>{out_features}
+                         : std::vector<int>{rows, out_features});
+    
+    // 计算
+    // 要生成的目标元素个数 rows * out_features
+    ParallelFor(rows * out_features, [&](int begin, int end) {
+        for (int result_index = begin; result_index < end; ++result_index) {
+            // 确定 x 对应行
+            int row = result_index / out_features;
+            // 获取对应行的元素 (in_features个元素)
+            const float* x_row = x.data.data() + static_cast<size_t>(row) * in_features;
+            // blocks 可被分为 out_features 组 [0, out_features)
+            // 确定 weight 对应 blocks 组别
+            int blocks_group_index = result_index % out_features;
+            // 确定 blocks 组别 的起始位置
+            int blocks_group_base = blocks_group_index * n_pre_row_block_num;
+            // 求和值
+            float sum = 0.0;
+            for (int block_index = 0; block_index < n_pre_row_block_num; ++block_index) {
+                // 获取组别内对应的block
+                const BlockType& block = blocks[blocks_group_base  + block_index];
+                // block 起始位置
+                int block_base = block_index * kBlockSize;
+                // block 终止位置
+                int block_end = std::min(block_base + kBlockSize, in_features);
+                // block 内各个元素进行乘积
+                for (int k = block_base; k < block_end; ++k) {
+                    // 反量化权重
+                    float w = dequant_fn(block, k - block_base);
+                    sum += w * x_row[k];
+                }
+            }
+            // 填充result对应位置
+            result.data[result_index] = sum;
+        }
+    });
+
+    return result;
+}
+
+// 获取Q8_0内指定idx的反量化值
+float DequantQ80(const BlockQ80& block, int idx) {
+    float scale = Fp16ToFloat(block.d);
+    return scale * static_cast<float>(block.qs[idx]);
 }
 
 }   // namespace
@@ -213,6 +304,12 @@ Tensor DequantizeFromQ80(const std::vector<BlockQ80>& blocks,
     }
 
     return dst;
+}
+
+Tensor LinearQ80(const Tensor& x, const std::vector<BlockQ80>& weight,
+                 const std::vector<int>& weight_shape) {
+    return LinearQuantizedImpl<BlockQ80, kQ80BlockSize>(x, weight, weight_shape,
+                                                        DequantQ80);
 }
 
 Tensor MatmulQ80(const std::vector<BlockQ80>& weight, 

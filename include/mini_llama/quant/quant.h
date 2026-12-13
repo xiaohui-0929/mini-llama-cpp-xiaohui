@@ -16,6 +16,10 @@ std::vector<BlockQ80> QuantizeToQ80(const Tensor& src);
 Tensor DequantizeFromQ80(const std::vector<BlockQ80>& blocks,
                          const std::vector<int>& shape);
 
+// Q8_0 Linear算子
+Tensor LinearQ80(const Tensor& x, const std::vector<BlockQ80>& weight,
+                 const std::vector<int>& weight_shape);
+
 // 伪量化乘法
 // 仅用于测试用例里，检查 Q8_0 和 F32 相乘差异
 Tensor MatmulQ80(const std::vector<BlockQ80>& weight, 

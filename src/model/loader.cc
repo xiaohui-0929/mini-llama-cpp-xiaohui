@@ -8,6 +8,8 @@
 #include <cmath>
 #include <algorithm>
 
+#include "mini_llama/quant/quantized_tensor.h"
+
 namespace mini_llama {
 
 static MiniLlamaModel LoadFailure(const std::string& message) {
@@ -663,11 +665,11 @@ static void ParseWeightInfoToModel(MiniLlamaModel& model,
         lw.attention_norm =
             LoadTensorByName(wf, tensor_map, prefix + "attention_norm");
         lw.wq =
-            LoadTensorByName(wf, tensor_map, prefix + "wq");
+            ToQuantizedTensor(LoadTensorByName(wf, tensor_map, prefix + "wq"));
         lw.wk =
-            LoadTensorByName(wf, tensor_map, prefix + "wk");
+            ToQuantizedTensor(LoadTensorByName(wf, tensor_map, prefix + "wk"));
         lw.wv =
-            LoadTensorByName(wf, tensor_map, prefix + "wv");
+            ToQuantizedTensor(LoadTensorByName(wf, tensor_map, prefix + "wv"));
         lw.bq =
             LoadOptionalTensorByName(wf, tensor_map, prefix + "bq");
         lw.bk =
@@ -675,18 +677,18 @@ static void ParseWeightInfoToModel(MiniLlamaModel& model,
         lw.bv =
             LoadOptionalTensorByName(wf, tensor_map, prefix + "bv");
         lw.wo = 
-            LoadTensorByName(wf, tensor_map, prefix + "wo");
+            ToQuantizedTensor(LoadTensorByName(wf, tensor_map, prefix + "wo"));
         lw.ffn_norm = 
             LoadTensorByName(wf, tensor_map, prefix + "ffn_norm");
         lw.w_gate = 
-            LoadTensorByName(wf, tensor_map, prefix + "w_gate");
+            ToQuantizedTensor(LoadTensorByName(wf, tensor_map, prefix + "w_gate"));
         lw.w_up = 
-            LoadTensorByName(wf, tensor_map, prefix + "w_up");
+            ToQuantizedTensor(LoadTensorByName(wf, tensor_map, prefix + "w_up"));
         lw.w_down = 
-            LoadTensorByName(wf, tensor_map, prefix + "w_down");
+            ToQuantizedTensor(LoadTensorByName(wf, tensor_map, prefix + "w_down"));
     }
     model.final_norm = LoadTensorByName(wf, tensor_map, "final_norm");
-    model.lm_head = LoadTensorByName(wf, tensor_map, "lm_head");
+    model.lm_head = ToQuantizedTensor(LoadTensorByName(wf, tensor_map, "lm_head"));
 }
 
 MiniLlamaModel LoadModel(const std::string& config_path,

@@ -100,7 +100,7 @@ int RunGenerate(int argc, char** argv) {
     unsigned int seed = 0;
     std::string dump_logits_dir;
     std::string tokenizer_path;
-    //std::string quant_type;   // 暂不考虑量化
+    //std::string quant_type;   // 暂不考虑对f32量化
     int n_threads = 0;
 
     // 收集可能的参数信息
@@ -142,10 +142,10 @@ int RunGenerate(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) {
             tokenizer_path = argv[++i];
         } else if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
-        if (!ParseIntArg(argv[++i], n_threads) || n_threads < 0) {
-            std::cerr << "Invalid --threads value.\n";
-            return 1;
-        }
+            if (!ParseIntArg(argv[++i], n_threads) || n_threads < 0) {
+                std::cerr << "Invalid --threads value.\n";
+                return 1;
+            } 
         } else if (std::strcmp(argv[i], "-h") == 0 ||
                    std::strcmp(argv[i], "--help") == 0) {
             PrintGenerateUsage(argv[0]);

@@ -14,10 +14,15 @@
 #include <set>
 
 #include "mini_llama/gguf/gguf.h"
+#include "mini_llama/quant/quantized_tensor.h"
+#include "mini_llama/quant/quant.h"
 
 namespace mini_llama {
 
 namespace {
+
+constexpr uint64_t kQuantBlockSize = 32;
+constexpr uint64_t kQuantBlockBytes = sizeof(BlockQ80);
 
 /**
  * 支持的模型架构。
@@ -456,7 +461,7 @@ void PrecheckTensors(const GgufReader& reader, const ModelConfig& config) {
 /**
  * 通用加载：shape 从文件推导（反序），类型决定转换方式。
  */
-Tensor LoadTensor(GgufReader& reader, const std::string& name) {
+QuantizedTensor LoadTensor(GgufReader& reader, const std::string& name) {
     const GgufTensorInfo* info = reader.GetTensorInfo(name);
     if (info == nullptr) {
         throw std::runtime_error("(BuildWeight) missing tensor: " + name);
@@ -468,22 +473,49 @@ Tensor LoadTensor(GgufReader& reader, const std::string& name) {
         numel *= static_cast<uint64_t>(dim);
     }
 
-    const size_t elem = ElementBytes(info->ggml_type);
+    // 读取Tensor对应的字节
     std::vector<uint8_t> raw;
     std::string error;
     if (!reader.ReadTensorData(name, raw, error)) {
         throw std::runtime_error("(BuildWeight) read " + name + " failed: " + error);
     }
-    if (raw.size() != numel * elem) {
+    // 校验读取的字节和理论字节数是否一致
+    bool mismatch = false;
+    uint64_t expected = 0;
+    if (info->ggml_type == GgufGgmlType::kggml_F16 || 
+        info->ggml_type == GgufGgmlType::kggml_F32) {
+        const size_t elem = ElementBytes(info->ggml_type);
+        expected = numel * elem;
+        if (raw.size() != expected) {
+            mismatch = true;
+        }
+    } else if (info->ggml_type == GgufGgmlType::kggml_Q8_0) {
+        if (numel % kQuantBlockSize != 0) {
+            throw std::runtime_error("(BuildWeight) " + name + 
+                ": The number of elements cannot be divided by Q8-0 block");
+        }
+        uint64_t block_number = numel / kQuantBlockSize;
+        if (block_number > std::numeric_limits<uint64_t>::max() / kQuantBlockBytes) {
+            throw std::runtime_error("(BuildWeight) " + name +
+                        ": Q8_0 block byte_size overflow");
+        }
+        expected = block_number * kQuantBlockBytes;
+        if (raw.size() != expected) {
+            mismatch = true;
+        }
+    }
+    if (mismatch) {
         throw std::runtime_error("(BuildWeight) " + name + ": byte count mismatch, got=" +
-                                 std::to_string(raw.size()) + ", expected=" +
-                                 std::to_string(numel * elem));
+                                    std::to_string(raw.size()) + ", expected=" +
+                                    std::to_string(expected));
     }
 
     Tensor tensor(shape, 0.0f);
+    QuantizedTensor quant_tensor;
     if (info->ggml_type == GgufGgmlType::kggml_F32) {
         std::memcpy(tensor.data.data(), raw.data(), raw.size());
-    } else {
+        quant_tensor = ToQuantizedTensor(tensor);
+    } else if (info->ggml_type == GgufGgmlType::kggml_F16) {
         // F16：逐字节拼出 uint16，避免 reinterpret_cast 的对齐/别名问题
         for (size_t i = 0; i < numel; ++i) {
             const uint16_t h = static_cast<uint16_t>(
@@ -491,8 +523,17 @@ Tensor LoadTensor(GgufReader& reader, const std::string& name) {
                 (static_cast<uint16_t>(raw[2 * i + 1]) << 8));
             tensor.data[i] = HalfToFloat(h);
         }
+        quant_tensor = ToQuantizedTensor(tensor);
+    } else if (info->ggml_type == GgufGgmlType::kggml_Q8_0) {
+        // Q8_0：前2字节为缩放因子 后续32字节为量化的具体内容
+        quant_tensor.type = QuantType::kQ80;
+        quant_tensor.shape = shape;
+        // block数量无法被整除的情况在上方被排除掉了
+        size_t block_number = numel / kQuantBlockSize;
+        quant_tensor.q8_0_data.resize(block_number);
+        std::memcpy(quant_tensor.q8_0_data.data(), raw.data(), raw.size());
     }
-    return tensor;
+    return quant_tensor;
 }
 
 /**
@@ -517,7 +558,22 @@ void ValidateLoadedModel(const MiniLlamaModel& model) {
     if (model.final_norm.data.size() != static_cast<size_t>(c.dim)) {
         throw std::runtime_error("(BuildWeight) final_norm is inconsistent with config");
     }
-    if (model.lm_head.data.size() != model.token_embedding.data.size()) {
+
+    bool lm_head_inconsisitent = false;
+    if (model.lm_head.type == QuantType::kF32) {
+        if (model.lm_head.f32_data.size() != model.token_embedding.data.size()) {
+            lm_head_inconsisitent = true;
+        }
+    } else if (model.lm_head.type == QuantType::kQ80) {
+        size_t numel = 1;
+        for (int dim : model.lm_head.shape) {
+            numel *= static_cast<size_t>(dim);
+        }
+        if (numel != model.token_embedding.data.size()) {
+            lm_head_inconsisitent = true;
+        }
+    }
+    if (lm_head_inconsisitent) {
         throw std::runtime_error("(BuildWeight) lm_head is inconsistent with "
                                  "token_embedding");
     }
@@ -568,36 +624,47 @@ MiniLlamaModel LoadGgufModel(GgufReader& reader) {
 
         // 加载时记录被消费的 tensor 名
         std::set<std::string> loaded;
-        auto load = [&](const std::string& name) {
+        auto load = [&](const std::string& name) -> QuantizedTensor {
             loaded.insert(name);
             return LoadTensor(reader, name);
         };
 
-        model.token_embedding = load("token_embd.weight");
-        model.final_norm = load("output_norm.weight");
+        auto load_f32 = [&](const std::string& name) -> Tensor {
+            QuantizedTensor qt = load(name);
+            switch (qt.type) {
+                case QuantType::kQ80:
+                    return DequantizeFromQ80(qt.q8_0_data, qt.shape);
+                case QuantType::kF32:
+                default:
+                    return ToTensor(qt);
+            }
+        };
+
+        model.token_embedding = load_f32("token_embd.weight");
+        model.final_norm = load_f32("output_norm.weight");
 
         model.layers.resize(static_cast<size_t>(c.n_layers));
         for (int layer = 0; layer < c.n_layers; ++layer) {
             LayerWeights& lw = model.layers[static_cast<size_t>(layer)];
             const std::string p = "blk." + std::to_string(layer) + ".";
-            lw.attention_norm = load(p + "attn_norm.weight");
+            lw.attention_norm = load_f32(p + "attn_norm.weight");
             lw.wq = load(p + "attn_q.weight");
             lw.wk = load(p + "attn_k.weight");
             lw.wv = load(p + "attn_v.weight");
             lw.wo = load(p + "attn_output.weight");
-            lw.ffn_norm = load(p + "ffn_norm.weight");
+            lw.ffn_norm = load_f32(p + "ffn_norm.weight");
             lw.w_gate = load(p + "ffn_gate.weight");
             lw.w_up = load(p + "ffn_up.weight");
             lw.w_down = load(p + "ffn_down.weight");
             // bias 可选：Llama 架构没有
             if (reader.GetTensorInfo(p + "attn_q.bias") != nullptr) {
-                lw.bq = load(p + "attn_q.bias");
+                lw.bq = load_f32(p + "attn_q.bias");
             }
             if (reader.GetTensorInfo(p + "attn_k.bias") != nullptr) {
-                lw.bk = load(p + "attn_k.bias");
+                lw.bk = load_f32(p + "attn_k.bias");
             }
             if (reader.GetTensorInfo(p + "attn_v.bias") != nullptr) {
-                lw.bv = load(p + "attn_v.bias");
+                lw.bv = load_f32(p + "attn_v.bias");
             }
         }
 
@@ -607,7 +674,7 @@ MiniLlamaModel LoadGgufModel(GgufReader& reader) {
         } else {
             // TODO(T3): tied 模型目前做拷贝（多占 544MB），
             // 后续改成共享存储或 MiniLlamaModel::tied_lm_head 标记，forward 里回退
-            model.lm_head = model.token_embedding;
+            model.lm_head = ToQuantizedTensor(model.token_embedding);
         }
 
         // 4. 结构性校验

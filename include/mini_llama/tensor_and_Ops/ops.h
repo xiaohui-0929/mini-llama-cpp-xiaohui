@@ -3,6 +3,7 @@
 
 #include "mini_llama/tensor_and_Ops/tensor.h"
 #include "mini_llama/model/model.h"
+#include "mini_llama/quant/quantized_tensor.h"
 
 namespace mini_llama {
 
@@ -11,6 +12,8 @@ Tensor Matmul(const Tensor& a, const Tensor& b);
 
 // linear 仿射变换
 Tensor Linear(const Tensor& x, const Tensor& weight);
+
+Tensor Linear(const Tensor& x, const QuantizedTensor& weight);
 
 // rmsNorm 均方根归一化 防止数值发散
 Tensor RmsNorm(const Tensor& x, const Tensor& weight, float eps);

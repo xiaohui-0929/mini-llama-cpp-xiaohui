@@ -6,6 +6,7 @@
 #include <iostream>
 
 #include "mini_llama/tensor_and_Ops/matmul_dispatch.h"
+#include "mini_llama/quant/quant.h"
 
 namespace mini_llama {
 
@@ -15,6 +16,16 @@ Tensor Matmul(const Tensor& a, const Tensor&b) {
 
 Tensor Linear(const Tensor& x, const Tensor& weight) {
     return LinearDispatch(x, weight, DefaultMatmulMode());
+}
+
+Tensor Linear(const Tensor& x, const QuantizedTensor& weight) {
+    switch (weight.type) {
+        case QuantType::kF32:
+            return Linear(x, ToTensor(weight));
+        case QuantType::kQ80:
+            return LinearQ80(x, weight.q8_0_data, weight.shape);
+    }
+    throw std::runtime_error("(Linear): unknown quant type");
 }
 
 Tensor RmsNorm(const Tensor& x, const Tensor& weight, float eps) {

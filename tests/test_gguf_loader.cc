@@ -44,7 +44,7 @@ bool TestGgufLoaderTinyFixture() {
     MINI_LLAMA_ASSERT_TRUE(model.final_norm.shape == std::vector<int>({32}));
     MINI_LLAMA_ASSERT_TRUE(model.lm_head.shape == std::vector<int>({128, 32}));
     // tiny fixture 没有 output.weight，lm_head 应与 token_embedding 共享数据
-    MINI_LLAMA_ASSERT_TRUE(model.lm_head.data == model.token_embedding.data);
+    MINI_LLAMA_ASSERT_TRUE(model.lm_head.f32_data == model.token_embedding.data);
 
     MINI_LLAMA_ASSERT_EQ(model.layers.size(), static_cast<size_t>(2));
     const auto& lw = model.layers[0];
@@ -121,8 +121,16 @@ bool TestGgufLoaderRealModel() {
     MINI_LLAMA_ASSERT_TRUE(model.final_norm.shape == std::vector<int>({896}));
     MINI_LLAMA_ASSERT_TRUE(model.lm_head.shape ==
                            std::vector<int>({151936, 896}));
-    MINI_LLAMA_ASSERT_EQ(model.lm_head.data.size(),
-                         model.token_embedding.data.size());
+    if (model.lm_head.type == QuantType::kF32) {
+        MINI_LLAMA_ASSERT_EQ(model.lm_head.f32_data.size(),
+                             model.token_embedding.data.size());
+    } else if (model.lm_head.type == QuantType::kQ80) {
+        size_t numel = 1;
+        for (int dim : model.lm_head.shape) {
+            numel *= static_cast<size_t>(dim);
+        }
+        MINI_LLAMA_ASSERT_EQ(numel, model.token_embedding.data.size());
+    }
 
     // 24 层，抽查第 0 层的 shape 和 bias
     MINI_LLAMA_ASSERT_EQ(model.layers.size(), static_cast<size_t>(24));
@@ -192,6 +200,31 @@ bool TestGgufLoaderRejectsIncompleteConfig() {
     return true;
 }
 
+/**
+ * 真实 Qwen2 q8_0 GGUF
+ */
+static bool TestGgufLoaderLoadsQ80() {
+    const std::string path =
+        SourcePath("models/qwen2.5-0.5b/qwen2-0_5b-instruct-q8_0.gguf");
+    if (!std::filesystem::exists(path)) {
+        return true;  // skip
+    }
+
+    MiniLlamaModel model = mini_llama::LoadGgufModel(path);
+    MINI_LLAMA_ASSERT_TRUE(model.loaded);
+    MINI_LLAMA_ASSERT_TRUE(model.load_error.empty());
+    MINI_LLAMA_ASSERT_EQ(model.config.vocab_size, 151936);
+    MINI_LLAMA_ASSERT_EQ(model.config.dim, 896);
+    MINI_LLAMA_ASSERT_EQ(model.config.n_layers, 24);
+    MINI_LLAMA_ASSERT_EQ(model.config.n_heads, 14);
+    MINI_LLAMA_ASSERT_EQ(model.config.n_kv_heads, 2);
+    MINI_LLAMA_ASSERT_EQ(model.config.head_dim, 64);
+    MINI_LLAMA_ASSERT_EQ(model.config.hidden_dim, 4864);
+    MINI_LLAMA_ASSERT_EQ(model.config.max_seq_len, 32768);
+    MINI_LLAMA_ASSERT_NEAR(model.config.rms_norm_eps, 1e-6f, 1e-7f);
+    return true;
+}
+
 static struct GgufLoaderTestRegistrar {
     GgufLoaderTestRegistrar() {
         RegisterTest("gguf_loader_tiny_fixture", TestGgufLoaderTinyFixture);
@@ -203,6 +236,8 @@ static struct GgufLoaderTestRegistrar {
         RegisterTest("gguf_loader_bad_magic", TestGgufLoaderRejectsBadMagic);
         RegisterTest("gguf_loader_incomplete_config",
                      TestGgufLoaderRejectsIncompleteConfig);
+        RegisterTest("gguf_loader_loads_Q80",
+                     TestGgufLoaderLoadsQ80);
     }
 } gguf_loader_test_registrar;
 
