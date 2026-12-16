@@ -10,6 +10,8 @@ namespace mini_llama {
 
 namespace {
 
+constexpr float kFp16Max = 65504.0f;
+
 // 通过位运算 将 float 转为 FP16
 uint16_t FloatToFp16(float value) {
     // 将 value 按位取出
@@ -103,6 +105,17 @@ size_t CheckedNumel(const std::vector<int>& shape, const std::string_view caller
     return total;
 }
 
+// 检查 shape 和 data 是否匹配
+void CheckedElementMatch(const Tensor& x, const std::string_view caller) {
+    size_t element_num = CheckedNumel(x.shape, caller);
+    if (element_num != x.data.size()) {
+        throw std::runtime_error(
+            std::string(caller) + 
+            ": Tensor shape element count mismatch f32_data size"
+        );
+    }
+}
+
 // 模板函数
 template <typename BlockType, int kBlockSize>
 Tensor LinearQuantizedImpl(const Tensor& x,
@@ -129,6 +142,8 @@ Tensor LinearQuantizedImpl(const Tensor& x,
             x.ShapeStringShort());
     }
 
+    CheckedElementMatch(x, "(linear_quantized)");
+
     int out_features = weight_shape[0];
     if (in_features != weight_shape[1]) {
         throw std::runtime_error(
@@ -142,7 +157,7 @@ Tensor LinearQuantizedImpl(const Tensor& x,
     size_t expected_block_num = static_cast<size_t>(out_features * n_pre_row_block_num);
     if (expected_block_num != blocks.size()) {
         throw std::runtime_error(
-            "linear_quantized: block count mismatch: expected " +
+            "(linear_quantized): block count mismatch: expected " +
             std::to_string(expected_block_num) + ", got " +
             std::to_string(blocks.size()));
     }
@@ -238,6 +253,10 @@ std::vector<BlockQ80> QuantizeToQ80(const Tensor& src) {
             std::memset(&block, 0, sizeof(block));
             if (max_abs > 0.0f) {
                 float d = max_abs / 127.0f; // 获取缩放因子
+                // 防止d超过Fp16上界导致 d=inf
+                if (d > kFp16Max) {
+                    d = kFp16Max;
+                }
                 block.d = FloatToFp16(d);   // 缩放因子转为Fp16存储
                 // 此处将Fp16反向转为Fp32 是为了对齐反量化操作
                 float stored_d = Fp16ToFloat(block.d);
@@ -245,6 +264,9 @@ std::vector<BlockQ80> QuantizeToQ80(const Tensor& src) {
                 // Q8_0 量化的本质 是将 block 内的数映射到 [-127, 127] 的 int8 区间
                 for (int i = 0; i < block_len; ++i) {
                     float q = src.data[base + i] * id;
+                    if (!std::isfinite(q)) {
+                        q = q > 0.0f ? 127.0f : -127.0f;
+                    }
                     // 每个数都将对应四舍五入后的一个整数
                     int qi = static_cast<int>(std::round(q));
                     if (qi > 127) {

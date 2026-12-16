@@ -90,6 +90,7 @@ using mini_llama::ForwardBatch;
 
 using mini_llama::QuantizeToQ80;
 using mini_llama::DequantizeFromQ80;
+using mini_llama::LinearQ80;
 using mini_llama::MatmulQ80;
 using mini_llama::CompareMatmulError;
 
