@@ -63,6 +63,8 @@ set(MINI_LLAMA_CORE_SOURCES
     src/gguf/gguf.cc
     src/gguf/gguf_loader.cc
     src/gguf/gguf_tokenizer.cc
+    src/quant/quantized_tensor.cc
+    src/quant/quant.cc
 )
 
 # --- Main executable ---
@@ -93,6 +95,7 @@ set(TEST_SOURCES
     tests/test_gguf.cc
     tests/test_gguf_tokenizer.cc
     tests/test_gguf_loader.cc
+    tests/test_quant.cc
 )
 
 add_executable(mini-llama-tests ${TEST_SOURCES})

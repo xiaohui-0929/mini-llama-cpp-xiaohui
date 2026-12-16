@@ -5,6 +5,7 @@
 
 #include "mini_llama/tensor_and_Ops/ops.h"
 #include "mini_llama/tensor_and_Ops/thread_pool.h"
+#include "mini_llama/quant/quantized_tensor.h"
 
 /**
  * 当前文件内实现 暂不考虑CUDA、量化等场景
@@ -84,7 +85,7 @@ static Tensor AddOptionalBias(const Tensor& x, const Tensor& bias,
  */
 static Tensor ForwardLinear(const MiniLlamaModel& model,
                             const std::string& name, const Tensor& x,
-                            const Tensor& weight)  {
+                            const QuantizedTensor& weight)  {
     return Linear(x, weight);
 }
 

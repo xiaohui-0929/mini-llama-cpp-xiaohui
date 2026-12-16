@@ -1,0 +1,365 @@
+#include "mini_llama/quant/quant.h"
+
+#include <cstring>
+#include <cmath>
+
+#include "mini_llama/tensor_and_Ops/ops.h"
+#include "mini_llama/tensor_and_Ops/thread_pool.h"
+
+namespace mini_llama {
+
+namespace {
+
+constexpr float kFp16Max = 65504.0f;
+
+// 通过位运算 将 float 转为 FP16
+uint16_t FloatToFp16(float value) {
+    // 将 value 按位取出
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+
+    uint32_t sign = (bits >> 16) & 0x8000u; // 符号位 1
+    int32_t exponent = static_cast<int32_t>((bits >> 23) & 0xffu) - 127 + 15;   // 指数 8
+    uint32_t mantissa = bits & 0x7fffffu;   // 尾数 23
+
+    if (exponent <= 0) {
+        if (exponent < -10) {
+            return static_cast<uint16_t>(sign);
+        }
+        mantissa |= 0x800000u;
+        uint32_t shifted = mantissa >> (1 - exponent);
+        if ((shifted & 0x00001000u) != 0) {
+            shifted += 0x00002000u;
+        }
+        return static_cast<uint16_t>(sign | (shifted >> 13));
+    }
+
+    if (exponent >= 31) {
+        return static_cast<uint16_t>(sign | 0x7c00u);
+    }
+
+    if ((mantissa & 0x00001000u) != 0) {
+        mantissa += 0x00002000u;
+        if ((mantissa & 0x00800000u) != 0) {
+            mantissa = 0;
+            ++exponent;
+            if (exponent >= 31) {
+                return static_cast<uint16_t>(sign | 0x7c00u);
+            }
+        }
+    }
+
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exponent) << 10) |
+                               (mantissa >> 13));
+}
+
+// 通过位运算 将 FP16 转为 float
+float Fp16ToFloat(uint16_t value) {
+    uint32_t sign = static_cast<uint32_t>(value & 0x8000u) << 16;   // 符号位 1
+    uint32_t exponent = (value >> 10) & 0x1fu;  // 指数 5
+    uint32_t mantissa = value & 0x03ffu;    // 尾数 10
+    uint32_t bits = 0;
+
+    if (exponent == 0) {
+        if (mantissa == 0) {
+            bits = sign;
+        } else {
+            exponent = 1;
+            while ((mantissa & 0x0400u) == 0) {
+                mantissa <<= 1;
+                --exponent;
+            }
+            mantissa &= 0x03ffu;
+            uint32_t exp32 = exponent + (127 - 15);
+            bits = sign | (exp32 << 23) | (mantissa << 13);
+        }
+    } else if (exponent == 31) {
+        bits = sign | 0x7f800000u | (mantissa << 13);
+    } else {
+        uint32_t exp32 = exponent + (127 - 15);
+        bits = sign | (exp32 << 23) | (mantissa << 13);
+    }
+
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+// 检查 shape 数值的正确性
+size_t CheckedNumel(const std::vector<int>& shape, const std::string_view caller) {
+    size_t total = 1;
+    for (size_t axis = 0; axis < shape.size(); ++axis) {
+        int dim = shape[axis];
+        if (dim <= 0) {
+            throw std::runtime_error(std::string(caller) + ": dimension at axis " +
+                               std::to_string(axis) +
+                               " must be positive, got " + std::to_string(dim));
+        }
+        size_t dim_size = static_cast<size_t>(dim);
+        if (total > std::numeric_limits<size_t>::max() / dim_size) {
+            throw std::runtime_error(std::string(caller) +
+                               ": shape element count overflow");
+        }
+        total *= dim_size;
+    }
+    return total;
+}
+
+// 检查 shape 和 data 是否匹配
+void CheckedElementMatch(const Tensor& x, const std::string_view caller) {
+    size_t element_num = CheckedNumel(x.shape, caller);
+    if (element_num != x.data.size()) {
+        throw std::runtime_error(
+            std::string(caller) + 
+            ": Tensor shape element count mismatch f32_data size"
+        );
+    }
+}
+
+// 模板函数
+template <typename BlockType, int kBlockSize>
+Tensor LinearQuantizedImpl(const Tensor& x,
+                           const std::vector<BlockType>& blocks,
+                           const std::vector<int>& weight_shape,
+                           float (*dequant_fn)(const BlockType&, int)) {
+    if (weight_shape.size() != 2) {
+        throw std::runtime_error("(linear_quantized): expected 2D weight shape");
+    }                       
+
+    int in_features;
+    int rows = 1;
+    bool is_one = false;
+    if (x.num_dims() == 1) {
+        in_features = x.shape[0];
+        is_one = true;
+    } else if (x.num_dims() == 2) {
+        in_features = x.shape[1];
+        rows = x.shape[0];
+    } else {
+        throw std::runtime_error(
+            "(linear_quantized): expected x shape [in_features] or [batch, "
+            "in_features], got " +
+            x.ShapeStringShort());
+    }
+
+    CheckedElementMatch(x, "(linear_quantized)");
+
+    int out_features = weight_shape[0];
+    if (in_features != weight_shape[1]) {
+        throw std::runtime_error(
+            "(linear_quantized): dimension mismatch x=" + x.ShapeStringShort() +
+            " weight=" +
+            QuantizedTensor{QuantType::kF32, weight_shape, {}, {}}.ShapeStringShort());
+    }
+
+    // 校验block数量
+    int n_pre_row_block_num = (in_features + kBlockSize - 1) / kBlockSize;
+    size_t expected_block_num = static_cast<size_t>(out_features * n_pre_row_block_num);
+    if (expected_block_num != blocks.size()) {
+        throw std::runtime_error(
+            "(linear_quantized): block count mismatch: expected " +
+            std::to_string(expected_block_num) + ", got " +
+            std::to_string(blocks.size()));
+    }
+
+    Tensor result(is_one ? std::vector<int>{out_features}
+                         : std::vector<int>{rows, out_features});
+    
+    // 计算
+    // 要生成的目标元素个数 rows * out_features
+    ParallelFor(rows * out_features, [&](int begin, int end) {
+        for (int result_index = begin; result_index < end; ++result_index) {
+            // 确定 x 对应行
+            int row = result_index / out_features;
+            // 获取对应行的元素 (in_features个元素)
+            const float* x_row = x.data.data() + static_cast<size_t>(row) * in_features;
+            // blocks 可被分为 out_features 组 [0, out_features)
+            // 确定 weight 对应 blocks 组别
+            int blocks_group_index = result_index % out_features;
+            // 确定 blocks 组别 的起始位置
+            int blocks_group_base = blocks_group_index * n_pre_row_block_num;
+            // 求和值
+            float sum = 0.0;
+            for (int block_index = 0; block_index < n_pre_row_block_num; ++block_index) {
+                // 获取组别内对应的block
+                const BlockType& block = blocks[blocks_group_base  + block_index];
+                // block 起始位置
+                int block_base = block_index * kBlockSize;
+                // block 终止位置
+                int block_end = std::min(block_base + kBlockSize, in_features);
+                // block 内各个元素进行乘积
+                for (int k = block_base; k < block_end; ++k) {
+                    // 反量化权重
+                    float w = dequant_fn(block, k - block_base);
+                    sum += w * x_row[k];
+                }
+            }
+            // 填充result对应位置
+            result.data[result_index] = sum;
+        }
+    });
+
+    return result;
+}
+
+// 获取Q8_0内指定idx的反量化值
+float DequantQ80(const BlockQ80& block, int idx) {
+    float scale = Fp16ToFloat(block.d);
+    return scale * static_cast<float>(block.qs[idx]);
+}
+
+}   // namespace
+
+std::vector<BlockQ80> QuantizeToQ80(const Tensor& src) {
+    if (src.size() == 0) {
+        return {};
+    }
+
+    // [out, in]
+    // 确定一行的数量
+    int row_size = 
+        src.num_dims() >= 2 ? src.shape.back() : static_cast<int>(src.size());
+    // 确定有几行
+    int n_rows =
+        src.num_dims() >= 2 ? static_cast<int>(src.size() / row_size) : 1;
+
+    // block 按行切
+    // 一行可以容纳几个 block
+    int row_blocks = (row_size + kQ80BlockSize - 1) / kQ80BlockSize;
+    size_t total_blocks = static_cast<size_t>(n_rows) * row_blocks;
+
+    std::vector<BlockQ80> blocks;
+    blocks.reserve(total_blocks);
+
+    // 按行切分
+    for (int row = 0; row < n_rows; ++row) {
+        int row_offset = row * row_size;
+        // 每行切若干 block
+        for (int rb = 0; rb < row_blocks; ++rb) {
+            int base = row_offset + rb * kQ80BlockSize; // 基准位置
+            int k_end = std::min(base + kQ80BlockSize, row_offset + row_size);  // 终止点
+            int block_len = k_end - base;
+
+            // 获取该组中的最大绝对值
+            float max_abs = 0.0f;
+            for (int k = 0; k < block_len; ++k) {
+                float abs_val = std::abs(src.data[base + k]);
+                if (abs_val > max_abs) {
+                    max_abs = abs_val;
+                }
+            }
+
+            BlockQ80 block;
+            std::memset(&block, 0, sizeof(block));
+            if (max_abs > 0.0f) {
+                float d = max_abs / 127.0f; // 获取缩放因子
+                // 防止d超过Fp16上界导致 d=inf
+                if (d > kFp16Max) {
+                    d = kFp16Max;
+                }
+                block.d = FloatToFp16(d);   // 缩放因子转为Fp16存储
+                // 此处将Fp16反向转为Fp32 是为了对齐反量化操作
+                float stored_d = Fp16ToFloat(block.d);
+                float id = stored_d == 0.0f ? 0.0f : 1.0f / stored_d;
+                // Q8_0 量化的本质 是将 block 内的数映射到 [-127, 127] 的 int8 区间
+                for (int i = 0; i < block_len; ++i) {
+                    float q = src.data[base + i] * id;
+                    if (!std::isfinite(q)) {
+                        q = q > 0.0f ? 127.0f : -127.0f;
+                    }
+                    // 每个数都将对应四舍五入后的一个整数
+                    int qi = static_cast<int>(std::round(q));
+                    if (qi > 127) {
+                        qi = 127;
+                    } else if (qi < -127) {
+                        qi = -127;
+                    }
+                    block.qs[i] = static_cast<int8_t>(qi);
+                }
+            } else {
+                block.d = 0;
+            }
+
+            // 空位置为0
+            for (int i = block_len; i < kQ80BlockSize; ++i) {
+                block.qs[i] = 0;
+            }
+            
+            blocks.push_back(block);
+        }
+    }
+
+    return blocks;
+}
+
+Tensor DequantizeFromQ80(const std::vector<BlockQ80>& blocks,
+                         const std::vector<int>& shape) {
+    size_t total = CheckedNumel(shape, "(DequantizeFromQ80)");
+
+    // 通过 shape 算出当前 shape 期望的 block 数量
+    int row_size = shape.size() >= 2 ? shape.back() : static_cast<int>(total);
+    int n_rows = shape.size() >= 2? static_cast<int>(total) / row_size : 1;
+    int row_blocks = (row_size + kQ80BlockSize - 1) / kQ80BlockSize;
+    size_t expected_blocks = static_cast<size_t>(n_rows) * row_blocks;
+
+    if (blocks.size() != expected_blocks) {
+        throw std::runtime_error(
+        "(DequantizeFromQ80): block count mismatch: expected " +
+        std::to_string(expected_blocks) + ", got " +
+        std::to_string(blocks.size()));
+    }
+    
+    Tensor dst(shape);
+    size_t block_idx = 0;
+    // 将各 blocks 内的元素 还原后 填入 dst
+    for (int row = 0; row < n_rows; ++row) {
+        int row_offset = row * row_size;
+        for (int rb = 0; rb < row_blocks; rb++) {
+            int base = row_offset + rb * kQ80BlockSize;
+            int k_end = std::min(base + kQ80BlockSize, row_offset + row_size);
+            const BlockQ80& block = blocks[block_idx++];
+            float d = Fp16ToFloat(block.d);
+            for (int k = base; k < k_end; ++k) {
+                dst.data[k] = d * static_cast<float>(block.qs[k - base]);
+            }
+        }
+    }
+
+    return dst;
+}
+
+Tensor LinearQ80(const Tensor& x, const std::vector<BlockQ80>& weight,
+                 const std::vector<int>& weight_shape) {
+    return LinearQuantizedImpl<BlockQ80, kQ80BlockSize>(x, weight, weight_shape,
+                                                        DequantQ80);
+}
+
+Tensor MatmulQ80(const std::vector<BlockQ80>& weight, 
+                 const Tensor& input,
+                 const std::vector<int>& weight_shape) {
+    auto weight_f32 = DequantizeFromQ80(weight, weight_shape);
+    return Matmul(weight_f32, input);
+    
+}
+
+float CompareMatmulError(const Tensor& weight, const Tensor& input) {
+    Tensor result_f32 = Matmul(weight, input);
+    auto weight_q80 = QuantizeToQ80(weight);
+    Tensor result_q80 = MatmulQ80(weight_q80, input, weight.shape);
+
+    if (result_f32.shape != result_q80.shape) {
+        throw std::runtime_error("(CompareMatmulError): shape mismatch");
+    }
+
+    float max_err = 0.0f;
+    for (size_t i = 0; i < result_f32.size(); ++i) {
+        float err = std::abs(result_f32.data[i] - result_q80.data[i]);
+        if (err > max_err) {
+            max_err = err;
+        }
+    }
+
+    return max_err;
+}
+
+}   // mini_llama
