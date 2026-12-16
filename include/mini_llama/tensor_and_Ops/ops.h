@@ -15,6 +15,11 @@ Tensor Linear(const Tensor& x, const Tensor& weight);
 
 Tensor Linear(const Tensor& x, const QuantizedTensor& weight);
 
+Tensor LinearF32(
+    const Tensor& x, 
+    const std::vector<float>& weight, 
+    const std::vector<int>& shape);
+
 // rmsNorm 均方根归一化 防止数值发散
 Tensor RmsNorm(const Tensor& x, const Tensor& weight, float eps);
 

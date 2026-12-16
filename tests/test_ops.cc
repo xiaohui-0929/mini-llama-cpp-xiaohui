@@ -125,6 +125,149 @@ static bool TestLinear2d() {
     return true;
 }
 
+/**
+ * LinearF32
+ */
+static bool TestLinearF32_1d() {
+    // x: [3], weight: [2, 3]
+    Tensor x({3}, 0.0f);
+    x[0] = 1.0f;
+    x[1] = 2.0f;
+    x[2] = 3.0f;
+    const std::vector<float> weight = {
+        1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+    };
+    Tensor y = LinearF32(x, weight, {2, 3});
+    MINI_LLAMA_ASSERT_EQ(y.num_dims(), 1);
+    MINI_LLAMA_ASSERT_EQ(y.shape[0], 2);
+    MINI_LLAMA_ASSERT_NEAR(y[0], 1.0f, 1e-5f);
+    MINI_LLAMA_ASSERT_NEAR(y[1], 2.0f, 1e-5f);
+    return true;
+}
+
+static bool TestLinearF32_2d() {
+    // x: [1, 3], weight: [2, 3] -> y: [1, 2]
+    Tensor x({1, 3}, 0.0f);
+    x[0] = 1.0f;
+    x[1] = 2.0f;
+    x[2] = 3.0f;
+    const std::vector<float> weight = {
+        2.0f, 0.0f, 1.0f,
+        0.0f, 1.0f, 2.0f,
+    };
+    Tensor y = LinearF32(x, weight, {2, 3});
+    MINI_LLAMA_ASSERT_EQ(y.num_dims(), 2);
+    MINI_LLAMA_ASSERT_EQ(y.shape[0], 1);
+    MINI_LLAMA_ASSERT_EQ(y.shape[1], 2);
+    MINI_LLAMA_ASSERT_NEAR(y[0], 2.0f * 1.0f + 1.0f * 3.0f, 1e-5f);
+    MINI_LLAMA_ASSERT_NEAR(y[1], 1.0f * 2.0f + 2.0f * 3.0f, 1e-5f);
+    return true;
+}
+
+static bool TestLinearF32MatchesLinear() {
+    // 非方阵、非单位矩阵，验证与 Tensor 版 Linear 数值一致
+    Tensor x({4}, 0.0f);
+    x[0] = 0.5f;
+    x[1] = -1.0f;
+    x[2] = 2.0f;
+    x[3] = 3.5f;
+    Tensor weight_tensor({3, 4}, 0.0f);
+    for (int i = 0; i < 12; ++i) {
+        weight_tensor[i] = static_cast<float>(i) * 0.25f - 0.5f;
+    }
+    Tensor expected = Linear(x, weight_tensor);
+    Tensor actual = LinearF32(x, weight_tensor.data, weight_tensor.shape);
+    MINI_LLAMA_ASSERT_EQ(actual.num_dims(), expected.num_dims());
+    MINI_LLAMA_ASSERT_EQ(actual.shape[0], expected.shape[0]);
+    for (int i = 0; i < 3; ++i) {
+        MINI_LLAMA_ASSERT_NEAR(actual[i], expected[i], 1e-5f);
+    }
+    return true;
+}
+
+static bool TestLinearF32RejectsBadWeightShape() {
+    Tensor x({3}, 0.0f);
+    const std::vector<float> weight = {1.0f, 2.0f, 3.0f};
+    try {
+        LinearF32(x, weight, {3});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for non-2D weight shape");
+    } catch (const std::runtime_error&) {
+        // expected
+    }
+    try {
+        LinearF32(x, weight, {1, 3, 1});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for non-2D weight shape");
+    } catch (const std::runtime_error&) {
+        // expected
+    }
+    return true;
+}
+
+static bool TestLinearF32RejectsBadXShape() {
+    const std::vector<float> weight = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    // [2, 3] 不允许，只支持 [in] 或 [1, in]
+    Tensor x2d({2, 3}, 0.0f);
+    try {
+        LinearF32(x2d, weight, {2, 3});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for [2, 3] x");
+    } catch (const std::runtime_error&) {
+        // expected
+    }
+    Tensor x3d({1, 1, 3}, 0.0f);
+    try {
+        LinearF32(x3d, weight, {2, 3});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for 3D x");
+    } catch (const std::runtime_error&) {
+        // expected
+    }
+    return true;
+}
+
+static bool TestLinearF32DimMismatch() {
+    Tensor x({3}, 0.0f);
+    const std::vector<float> weight(8, 0.0f);
+    try {
+        LinearF32(x, weight, {2, 4});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for LinearF32 dim mismatch");
+    } catch (const std::runtime_error&) {
+        // expected
+    }
+    return true;
+}
+
+static bool TestLinearF32WeightSizeMismatch() {
+    Tensor x({3}, 0.0f);
+    // shape 声称 [2, 3]，但数据只有 5 个元素
+    const std::vector<float> weight = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f};
+    try {
+        LinearF32(x, weight, {2, 3});
+        MINI_LLAMA_ASSERT_FAIL(
+            "expected exception for LinearF32 weight data size mismatch");
+    } catch (const std::runtime_error&) {
+        // expected
+    }
+    return true;
+}
+
+static bool TestLinearQuantizedF32MatchesLinear() {
+    // 覆盖 QuantizedTensor kF32 分支（原 ToTensor 拷贝路径）
+    Tensor x({3}, 0.0f);
+    x[0] = 1.0f;
+    x[1] = 2.0f;
+    x[2] = 3.0f;
+    QuantizedTensor q;
+    q.type = QuantType::kF32;
+    q.shape = {2, 3};
+    q.f32_data = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    Tensor y = Linear(x, q);
+    MINI_LLAMA_ASSERT_EQ(y.num_dims(), 1);
+    MINI_LLAMA_ASSERT_EQ(y.shape[0], 2);
+    MINI_LLAMA_ASSERT_NEAR(y[0], 1.0f, 1e-5f);
+    MINI_LLAMA_ASSERT_NEAR(y[1], 2.0f, 1e-5f);
+    return true;
+}
+
 static bool TestLinearShapeMismatch() {
     Tensor x({3}, 0.0f);
     Tensor weight({2, 4}, 0.0f);
@@ -470,8 +613,24 @@ static struct OpsTestRegistrar {
                     TestLinear1d);
         RegisterTest("linear_2d", 
                     TestLinear2d);
-        RegisterTest("linear_shape_mismatch", 
+        RegisterTest("linear_shape_mismatch",
                     TestLinearShapeMismatch);
+        RegisterTest("linear_f32_1d",
+                    TestLinearF32_1d);
+        RegisterTest("linear_f32_2d",
+                    TestLinearF32_2d);
+        RegisterTest("linear_f32_matches_linear",
+                    TestLinearF32MatchesLinear);
+        RegisterTest("linear_f32_rejects_bad_weight_shape",
+                    TestLinearF32RejectsBadWeightShape);
+        RegisterTest("linear_f32_rejects_bad_x_shape",
+                    TestLinearF32RejectsBadXShape);
+        RegisterTest("linear_f32_dim_mismatch",
+                    TestLinearF32DimMismatch);
+        RegisterTest("linear_f32_weight_size_mismatch",
+                    TestLinearF32WeightSizeMismatch);
+        RegisterTest("linear_quantized_f32_matches_linear",
+                    TestLinearQuantizedF32MatchesLinear);
         RegisterTest("rmsnorm_unit", 
                     TestRmsNormUnit);
         RegisterTest("rmsnorm_scaled", 

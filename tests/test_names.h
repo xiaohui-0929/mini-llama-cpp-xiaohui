@@ -65,6 +65,7 @@ using mini_llama::MakeTensor4D;
 
 using mini_llama::Matmul;
 using mini_llama::Linear;
+using mini_llama::LinearF32;
 using mini_llama::RmsNorm;
 using mini_llama::Softmax;
 using mini_llama::Silu;

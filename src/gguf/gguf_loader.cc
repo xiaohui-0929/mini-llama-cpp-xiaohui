@@ -510,12 +510,14 @@ QuantizedTensor LoadTensor(GgufReader& reader, const std::string& name) {
                                     std::to_string(expected));
     }
 
-    Tensor tensor(shape, 0.0f);
     QuantizedTensor quant_tensor;
     if (info->ggml_type == GgufGgmlType::kggml_F32) {
-        std::memcpy(tensor.data.data(), raw.data(), raw.size());
-        quant_tensor = ToQuantizedTensor(tensor);
+        quant_tensor.type = QuantType::kF32;
+        quant_tensor.shape = shape;
+        quant_tensor.f32_data.resize(static_cast<size_t>(numel));
+        std::memcpy(quant_tensor.f32_data.data(), raw.data(), raw.size());
     } else if (info->ggml_type == GgufGgmlType::kggml_F16) {
+        Tensor tensor(shape, 0.0f);
         // F16：逐字节拼出 uint16，避免 reinterpret_cast 的对齐/别名问题
         for (size_t i = 0; i < numel; ++i) {
             const uint16_t h = static_cast<uint16_t>(

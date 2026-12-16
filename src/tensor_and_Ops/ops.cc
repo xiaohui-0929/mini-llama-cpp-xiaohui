@@ -18,10 +18,56 @@ Tensor Linear(const Tensor& x, const Tensor& weight) {
     return LinearDispatch(x, weight, DefaultMatmulMode());
 }
 
+Tensor LinearF32(
+    const Tensor& x, 
+    const std::vector<float>& weight, 
+    const std::vector<int>& shape) {
+
+	if (shape.size() != 2 || shape[0] < 0 || shape[1] < 0) {
+		throw std::runtime_error("(LinearF32): expected weight shape [out_features, in_features]");
+	}
+    const size_t expected_weight_size =
+        static_cast<size_t>(shape[0]) * static_cast<size_t>(shape[1]);
+    if (weight.size() != expected_weight_size) {
+		throw std::runtime_error(
+            "(LinearF32): weight data size mismatch");
+    }
+
+    int in_features = 0;
+	bool is_1d = true;
+    if (x.num_dims() == 1) {
+        in_features = x.shape[0];
+    } else if (x.num_dims() == 2 && x.shape[0] == 1) {
+        in_features = x.shape[1];
+		is_1d = false;
+    } else {
+		throw std::runtime_error(
+            "(LinearF32): expected x shape [in_features] or [1, in_features]");
+	}
+    if (in_features != shape[1]) {
+		throw std::runtime_error("(LinearF32): dimension mismatch");
+    }
+
+    // 朴素实现
+	int out_features = shape[0];
+	Tensor result(is_1d ? std::vector<int>{out_features} :
+						  std::vector<int>{1, out_features});
+	for (int out_row = 0; out_row < out_features; ++out_row) {
+        size_t base = static_cast<size_t>(out_row) * static_cast<size_t>(in_features);
+        float sum = 0.0f;
+        for (int in = 0; in < in_features; ++in) {
+            sum += x[in] * weight[base + static_cast<size_t>(in)];
+        }
+        result[out_row] = sum;
+	}
+    
+    return result;
+};
+
 Tensor Linear(const Tensor& x, const QuantizedTensor& weight) {
     switch (weight.type) {
         case QuantType::kF32:
-            return Linear(x, ToTensor(weight));
+            return LinearF32(x, weight.f32_data, weight.shape);
         case QuantType::kQ80:
             return LinearQ80(x, weight.q8_0_data, weight.shape);
     }
