@@ -30,6 +30,19 @@ static_assert(sizeof(BlockQ80) == sizeof(uint16_t) + kQ80BlockSize,
               "worng Q8_0 block size");
 
 //-------------------------------------------------------------------------
+// Q4_0 block layout 和ggml保持一致
+//-------------------------------------------------------------------------
+constexpr int kQ40BlockSize = 32;
+
+struct BlockQ40 {
+    uint16_t d;     // FP16 block的缩放因子
+    uint8_t qs[16]; // int8 32个量化值 每byte存放2个
+};
+
+static_assert(sizeof(BlockQ40) == sizeof(uint16_t) + kQ40BlockSize / 2,
+              "worng Q4_0 block size");
+
+//-------------------------------------------------------------------------
 // QuantizedTensor
 //-------------------------------------------------------------------------
 struct QuantizedTensor {
@@ -38,6 +51,7 @@ struct QuantizedTensor {
 
     std::vector<float> f32_data;
     std::vector<BlockQ80> q8_0_data;
+    std::vector<BlockQ40> q4_0_data;
 
     // 获取元素个数
     size_t num_elements() const {

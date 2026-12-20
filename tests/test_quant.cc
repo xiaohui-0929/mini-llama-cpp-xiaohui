@@ -359,6 +359,326 @@ static bool TestToTensorRejectsInvalidShape() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Q4_0 quantization / dequantization
+// ---------------------------------------------------------------------------
+static bool TestQ40BlockLayout() {
+    MINI_LLAMA_ASSERT_EQ(kQ40BlockSize, 32);
+    MINI_LLAMA_ASSERT_EQ(sizeof(BlockQ40), 18);
+    return true;
+}
+
+static bool TestQ40RoundtripIdentity() {
+    Tensor src({32}, 0.0f);
+    for (int i = 0; i < 32; ++i) {
+        src.data[i] = static_cast<float>(i) * 0.1f;
+    }
+
+    auto blocks = QuantizeToQ40(src);
+    MINI_LLAMA_ASSERT_EQ(blocks.size(), 1);
+
+    Tensor dst = DequantizeFromQ40(blocks, src.shape);
+    MINI_LLAMA_ASSERT_EQ(dst.shape.size(), 1);
+    MINI_LLAMA_ASSERT_EQ(dst.shape[0], 32);
+
+    // Q4_0 单元素理论误差上界是 0.5 * scale
+    // 本例最大值 3.1，scale = 3.1 / 7.0 ≈ 0.443，误差上界约 0.221
+    float max_err = 0.0f;
+    for (size_t i = 0; i < src.size(); ++i) {
+        float err = std::abs(src.data[i] - dst.data[i]);
+        if (err > max_err) {
+            max_err = err;
+        }
+    }
+    MINI_LLAMA_ASSERT_TRUE(max_err < 0.25f);
+    return true;
+}
+
+static bool TestQ40AllZeros() {
+    Tensor src({64}, 0.0f);
+    auto blocks = QuantizeToQ40(src);
+    MINI_LLAMA_ASSERT_EQ(blocks.size(), 2);
+
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        MINI_LLAMA_ASSERT_EQ(blocks[b].d, 0);
+        for (int j = 0; j < 16; ++j) {
+            MINI_LLAMA_ASSERT_EQ(blocks[b].qs[j], 0);
+        }
+    }
+
+    Tensor dst = DequantizeFromQ40(blocks, src.shape);
+    MINI_LLAMA_ASSERT_EQ(dst.size(), 64);
+    for (size_t i = 0; i < dst.size(); ++i) {
+        MINI_LLAMA_ASSERT_NEAR(dst.data[i], 0.0f, 1e-6f);
+    }
+    return true;
+}
+
+static bool TestQ40MultiBlock() {
+    Tensor src({200}, 0.0f);
+    for (int i = 0; i < 200; ++i) {
+        src.data[i] = static_cast<float>(i) * 0.05f;
+    }
+
+    auto blocks = QuantizeToQ40(src);
+    MINI_LLAMA_ASSERT_EQ(blocks.size(), 7);
+
+    Tensor dst = DequantizeFromQ40(blocks, src.shape);
+    MINI_LLAMA_ASSERT_EQ(dst.shape[0], 200);
+
+    float max_err = 0.0f;
+    for (size_t i = 0; i < src.size(); ++i) {
+        float err = std::abs(src.data[i] - dst.data[i]);
+        if (err > max_err) {
+            max_err = err;
+        }
+    }
+    // 0.5 * 9.95 / 7.0 ≈ 0.711
+    MINI_LLAMA_ASSERT_TRUE(max_err < 0.8f);
+
+    return true;
+}
+
+// 验证 nibble 打包顺序（低4位=前半块、高4位=后半块）、偏移 8 以及 ±7 边界
+static bool TestQ40PackingAndLevels() {
+    Tensor src({32}, 0.0f);
+    src.data[0] = 7.0f;
+    src.data[16] = -7.0f;
+
+    auto blocks = QuantizeToQ40(src);
+    MINI_LLAMA_ASSERT_EQ(blocks.size(), 1);
+
+    // max_abs = 7 -> d = 1.0，FP16 编码为 0x3C00
+    MINI_LLAMA_ASSERT_EQ(blocks[0].d, 0x3C00);
+    // +7 -> 编码 15（低4位），-7 -> 编码 1（高4位）
+    MINI_LLAMA_ASSERT_EQ(blocks[0].qs[0], 0x1F);
+    // 其余元素为 0 -> 编码 8
+    for (int j = 1; j < 16; ++j) {
+        MINI_LLAMA_ASSERT_EQ(blocks[0].qs[j], 0x88);
+    }
+
+    Tensor dst = DequantizeFromQ40(blocks, src.shape);
+    MINI_LLAMA_ASSERT_NEAR(dst.data[0], 7.0f, 1e-6f);
+    MINI_LLAMA_ASSERT_NEAR(dst.data[16], -7.0f, 1e-6f);
+    MINI_LLAMA_ASSERT_NEAR(dst.data[1], 0.0f, 1e-6f);
+    return true;
+}
+
+// 当前量化方案下编码值只落在 [1, 15]，0 号编码不会被产生
+static bool TestQ40CodesNeverZero() {
+    Tensor src({64}, 0.0f);
+    for (int i = 0; i < 64; ++i) {
+        src.data[i] = static_cast<float>(i % 17) * 0.37f - 2.5f;
+    }
+
+    auto blocks = QuantizeToQ40(src);
+    MINI_LLAMA_ASSERT_EQ(blocks.size(), 2);
+
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        for (int j = 0; j < 16; ++j) {
+            int q0 = static_cast<int>(blocks[b].qs[j] & 0x0F);
+            int q1 = static_cast<int>(blocks[b].qs[j] >> 4);
+            MINI_LLAMA_ASSERT_TRUE(q0 >= 1 && q0 <= 15);
+            MINI_LLAMA_ASSERT_TRUE(q1 >= 1 && q1 <= 15);
+        }
+    }
+    return true;
+}
+
+// 2D 张量按行分块；行尾不足 32 个元素时，缺失位置量化后反量化应为 0
+static bool TestQ40MultiRowPartialBlock() {
+    Tensor src({2, 40});
+    for (size_t i = 0; i < src.size(); ++i) {
+        src.data[i] = static_cast<float>(i) * 0.01f - 0.2f;
+    }
+
+    // 每行 40 个元素 -> 2 个 block，共 4 个 block
+    auto blocks = QuantizeToQ40(src);
+    MINI_LLAMA_ASSERT_EQ(blocks.size(), 4);
+
+    // 第 0 行第 2 个 block 只有 8 个有效元素（下标 32..39，对应 qs[0..7] 低4位）
+    // 其余位置按 0 编码为 8
+    for (int j = 0; j < 8; ++j) {
+        MINI_LLAMA_ASSERT_EQ(blocks[1].qs[j] >> 4, 8);
+    }
+    for (int j = 8; j < 16; ++j) {
+        MINI_LLAMA_ASSERT_EQ(blocks[1].qs[j], 0x88);
+    }
+
+    Tensor dst = DequantizeFromQ40(blocks, src.shape);
+    MINI_LLAMA_ASSERT_EQ(dst.shape.size(), 2);
+    MINI_LLAMA_ASSERT_EQ(dst.shape[0], 2);
+    MINI_LLAMA_ASSERT_EQ(dst.shape[1], 40);
+    MINI_LLAMA_ASSERT_EQ(dst.size(), 80);
+
+    float max_err = 0.0f;
+    for (size_t i = 0; i < src.size(); ++i) {
+        float err = std::abs(src.data[i] - dst.data[i]);
+        if (err > max_err) {
+            max_err = err;
+        }
+    }
+    // 该组数据最大绝对值 0.59，scale 约 0.084，单元素误差上界约 0.042
+    MINI_LLAMA_ASSERT_TRUE(max_err < 0.08f);
+    return true;
+}
+
+// 最大值超出 FP16 缩放因子上界时，缩放因子被钳制且反量化结果仍为有限值
+static bool TestQ40HugeValueClampsScaleNoNaN() {
+    Tensor src({32}, 0.0f);
+    src.data[0] = 1e7f;
+
+    auto blocks = QuantizeToQ40(src);
+    MINI_LLAMA_ASSERT_EQ(blocks.size(), 1);
+    // d = 1e7 / 7 被钳制到 FP16 上界 65504 (0x7BFF)
+    MINI_LLAMA_ASSERT_EQ(blocks[0].d, 0x7BFF);
+
+    Tensor dst = DequantizeFromQ40(blocks, src.shape);
+    for (size_t i = 0; i < dst.size(); ++i) {
+        MINI_LLAMA_ASSERT_TRUE(std::isfinite(dst.data[i]));
+    }
+    // 最大可表示值为 65504 * 7 = 458528
+    MINI_LLAMA_ASSERT_NEAR(dst.data[0], 458528.0f, 1.0f);
+    return true;
+}
+
+// 缩放因子未超出 FP16 上界时不应被钳制
+static bool TestQ40LargeValueNotClamped() {
+    Tensor src({32}, 0.0f);
+    src.data[0] = 2e5f;  // d = 2e5 / 7 ≈ 28571 < 65504
+
+    auto blocks = QuantizeToQ40(src);
+    MINI_LLAMA_ASSERT_EQ(blocks.size(), 1);
+
+    Tensor dst = DequantizeFromQ40(blocks, src.shape);
+    MINI_LLAMA_ASSERT_TRUE(std::isfinite(dst.data[0]));
+    MINI_LLAMA_ASSERT_NEAR(dst.data[0], 2e5f, 2e4f);
+    return true;
+}
+
+// Inf 输入被夹到 ±7，量化/反量化结果仍为有限值
+static bool TestQ40InfInputsStayFinite() {
+    Tensor src({32}, 1.0f);
+    src.data[0] = std::numeric_limits<float>::infinity();
+    src.data[1] = -std::numeric_limits<float>::infinity();
+
+    auto blocks = QuantizeToQ40(src);
+    MINI_LLAMA_ASSERT_EQ(blocks.size(), 1);
+
+    Tensor dst = DequantizeFromQ40(blocks, src.shape);
+    for (size_t i = 0; i < dst.size(); ++i) {
+        MINI_LLAMA_ASSERT_TRUE(std::isfinite(dst.data[i]));
+    }
+    MINI_LLAMA_ASSERT_TRUE(dst.data[0] > 0.0f);
+    MINI_LLAMA_ASSERT_TRUE(dst.data[1] < 0.0f);
+    return true;
+}
+
+// 含 NaN 的 block 应抛出带 (QuantizeToQ40) 前缀的错误
+static bool TestQ40NaNThrows() {
+    Tensor src({32}, 1.0f);
+    src.data[5] = std::numeric_limits<float>::quiet_NaN();
+
+    try {
+        (void)QuantizeToQ40(src);
+        MINI_LLAMA_ASSERT_FAIL("expected exception for NaN input");
+    } catch (const std::runtime_error& e) {
+        MINI_LLAMA_ASSERT_TRUE(
+            std::string(e.what()).find("(QuantizeToQ40)") != std::string::npos);
+    }
+    return true;
+}
+
+// 全 NaN 的 block 当前走 max_abs == 0 分支，退化为全零而不抛异常
+static bool TestQ40AllNaNBecomesZero() {
+    Tensor src({32}, std::numeric_limits<float>::quiet_NaN());
+
+    auto blocks = QuantizeToQ40(src);
+    MINI_LLAMA_ASSERT_EQ(blocks.size(), 1);
+    MINI_LLAMA_ASSERT_EQ(blocks[0].d, 0);
+
+    Tensor dst = DequantizeFromQ40(blocks, src.shape);
+    for (size_t i = 0; i < dst.size(); ++i) {
+        MINI_LLAMA_ASSERT_TRUE(std::isfinite(dst.data[i]));
+        MINI_LLAMA_ASSERT_NEAR(dst.data[i], 0.0f, 1e-6f);
+    }
+    return true;
+}
+
+static bool TestQ40EmptyTensor() {
+    Tensor src;
+    auto blocks = QuantizeToQ40(src);
+    MINI_LLAMA_ASSERT_EQ(blocks.size(), 0);
+    return true;
+}
+
+// 手工构造 block 验证反量化：低4位对应前半块、高4位对应后半块，
+// 编码 q 解码为 (q - 8) * d
+static bool TestQ40DequantizeManualBlock() {
+    BlockQ40 block{};
+    block.d = 0x3C00;    // FP16 1.0
+    for (int j = 0; j < 16; ++j) {
+        block.qs[j] = 0x88;  // 编码 8 -> 数值 0
+    }
+    block.qs[0] = 0x0F;  // 低4位=15 -> 下标 0 为 +7；高4位=0 -> 下标 16 为 -8
+    block.qs[1] = 0x00;  // 下标 1 与 17 均为 -8
+
+    std::vector<BlockQ40> blocks = {block};
+    Tensor dst = DequantizeFromQ40(blocks, {32});
+    MINI_LLAMA_ASSERT_EQ(dst.size(), 32);
+    MINI_LLAMA_ASSERT_NEAR(dst.data[0], 7.0f, 1e-6f);
+    MINI_LLAMA_ASSERT_NEAR(dst.data[16], -8.0f, 1e-6f);
+    MINI_LLAMA_ASSERT_NEAR(dst.data[1], -8.0f, 1e-6f);
+    MINI_LLAMA_ASSERT_NEAR(dst.data[17], -8.0f, 1e-6f);
+    MINI_LLAMA_ASSERT_NEAR(dst.data[2], 0.0f, 1e-6f);
+    return true;
+}
+
+static bool TestDequantizeQ40RejectsBlockCountMismatch() {
+    Tensor src({64}, 1.0f);
+    auto blocks = QuantizeToQ40(src);
+
+    auto fewer = blocks;
+    fewer.pop_back();
+    try {
+        (void)DequantizeFromQ40(fewer, src.shape);
+        MINI_LLAMA_ASSERT_FAIL("expected exception for too few blocks");
+    } catch (const std::runtime_error& e) {
+        MINI_LLAMA_ASSERT_TRUE(
+            std::string(e.what()).find("(DequantizeFromQ40)") != std::string::npos);
+    }
+
+    auto more = blocks;
+    more.push_back(blocks[0]);
+    try {
+        (void)DequantizeFromQ40(more, src.shape);
+        MINI_LLAMA_ASSERT_FAIL("expected exception for too many blocks");
+    } catch (const std::runtime_error&) {
+        // expected
+    }
+    return true;
+}
+
+static bool TestDequantizeQ40RejectsBadShape() {
+    Tensor src({32}, 1.0f);
+    auto blocks = QuantizeToQ40(src);
+
+    try {
+        (void)DequantizeFromQ40(blocks, {-1});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for negative shape");
+    } catch (const std::runtime_error&) {
+        // expected
+    }
+
+    try {
+        (void)DequantizeFromQ40(blocks, {0});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for zero shape");
+    } catch (const std::runtime_error&) {
+        // expected
+    }
+    return true;
+}
+
 static struct QuantTestRegistrar {
     QuantTestRegistrar() {
         RegisterTest("q8_0_block_layout", TestQ80BlockLayout);
@@ -382,6 +702,28 @@ static struct QuantTestRegistrar {
                  TestLinearQ80RejectsInputDataSizeMismatch);
         RegisterTest("linear_q8_0_rejects_block_count_mismatch",
                  TestLinearQ80RejectsBlockCountMismatch);
+        RegisterTest("q4_0_block_layout", TestQ40BlockLayout);
+        RegisterTest("q4_0_roundtrip_identity", TestQ40RoundtripIdentity);
+        RegisterTest("q4_0_all_zeros", TestQ40AllZeros);
+        RegisterTest("q4_0_multi_block", TestQ40MultiBlock);
+        RegisterTest("q4_0_packing_and_levels", TestQ40PackingAndLevels);
+        RegisterTest("q4_0_codes_never_zero", TestQ40CodesNeverZero);
+        RegisterTest("q4_0_multi_row_partial_block",
+                 TestQ40MultiRowPartialBlock);
+        RegisterTest("q4_0_huge_value_clamps_scale_no_nan",
+                 TestQ40HugeValueClampsScaleNoNaN);
+        RegisterTest("q4_0_large_value_not_clamped",
+                 TestQ40LargeValueNotClamped);
+        RegisterTest("q4_0_inf_inputs_stay_finite", TestQ40InfInputsStayFinite);
+        RegisterTest("q4_0_nan_throws", TestQ40NaNThrows);
+        RegisterTest("q4_0_all_nan_becomes_zero", TestQ40AllNaNBecomesZero);
+        RegisterTest("q4_0_empty_tensor", TestQ40EmptyTensor);
+        RegisterTest("q4_0_dequantize_manual_block",
+                 TestQ40DequantizeManualBlock);
+        RegisterTest("dequantize_q4_0_rejects_block_count_mismatch",
+                 TestDequantizeQ40RejectsBlockCountMismatch);
+        RegisterTest("dequantize_q4_0_rejects_bad_shape",
+                 TestDequantizeQ40RejectsBadShape);
         RegisterTest("to_tensor_valid", TestToTensorValid);
         RegisterTest("to_tensor_rejects_shape_data_mismatch",
                  TestToTensorRejectsShapeDataMismatch);

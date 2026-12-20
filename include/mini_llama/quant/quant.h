@@ -16,6 +16,14 @@ std::vector<BlockQ80> QuantizeToQ80(const Tensor& src);
 Tensor DequantizeFromQ80(const std::vector<BlockQ80>& blocks,
                          const std::vector<int>& shape);
 
+// ----------------------------------------------------------------------
+// Quantize / Dequantize (Q4_0)
+// ----------------------------------------------------------------------
+std::vector<BlockQ40> QuantizeToQ40(const Tensor& src);
+
+Tensor DequantizeFromQ40(const std::vector<BlockQ40>& blocks,
+                         const std::vector<int>& shape);
+
 // Q8_0 Linear算子
 Tensor LinearQ80(const Tensor& x, const std::vector<BlockQ80>& weight,
                  const std::vector<int>& weight_shape);

@@ -22,6 +22,7 @@
 
 // constexpr
 using mini_llama::kQ80BlockSize;
+using mini_llama::kQ40BlockSize;
 
 // enum class
 using mini_llama::RopeType;
@@ -44,6 +45,7 @@ using mini_llama::GgufMetadataKV;
 using mini_llama::GgufMetadataValue;
 using mini_llama::GgufTensorInfo;
 using mini_llama::BlockQ80;
+using mini_llama::BlockQ40;
 using mini_llama::QuantizedTensor;
 
 // class
@@ -93,5 +95,7 @@ using mini_llama::DequantizeFromQ80;
 using mini_llama::LinearQ80;
 using mini_llama::MatmulQ80;
 using mini_llama::CompareMatmulError;
+using mini_llama::QuantizeToQ40;
+using mini_llama::DequantizeFromQ40;
 
 #endif  // TESTS_TEST_NAMES_H_

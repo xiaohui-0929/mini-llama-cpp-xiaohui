@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <cmath>
+#include <algorithm>
 
 #include "mini_llama/tensor_and_Ops/ops.h"
 #include "mini_llama/tensor_and_Ops/thread_pool.h"
@@ -321,6 +322,132 @@ Tensor DequantizeFromQ80(const std::vector<BlockQ80>& blocks,
             float d = Fp16ToFloat(block.d);
             for (int k = base; k < k_end; ++k) {
                 dst.data[k] = d * static_cast<float>(block.qs[k - base]);
+            }
+        }
+    }
+
+    return dst;
+}
+
+std::vector<BlockQ40> QuantizeToQ40(const Tensor& src) {
+    if (src.size() == 0) {
+        return {};
+    }
+
+    int row_size = src.num_dims() >= 2 ?
+        src.shape.back() : static_cast<int>(src.size());
+    int row_num = src.num_dims() >= 2 ?
+        static_cast<int>(src.size()) / row_size : 1;
+    int row_blocks = (row_size + kQ40BlockSize - 1) / kQ40BlockSize;
+    size_t total_blocks = static_cast<size_t>(row_blocks) * row_num;
+
+    std::vector<BlockQ40> blocks;
+    blocks.reserve(total_blocks);
+
+    auto quantize_q4 = [](float x, const int idx) -> int {
+        if (std::isnan(x)) {
+            throw std::runtime_error(
+                "(QuantizeToQ40): src.data[" + 
+                std::to_string(idx) + 
+                "] * id is Nan");
+        }
+        x = std::clamp(x, -7.0f, 7.0f);
+        return static_cast<int>(std::round(x + 8.0f));
+    };
+
+    for (int row = 0; row < row_num; ++row) {
+        int row_offset = row * row_size;
+        for (int row_b = 0; row_b < row_blocks; ++row_b) {
+            int base = row_offset + row_b * kQ40BlockSize;
+            int k_end = std::min(base + kQ40BlockSize, row_offset + row_size);
+
+            // 获取当前 block 的最大值
+            float max_abs = 0.0f;
+            for (int k = base; k < k_end; ++k) {
+                float tmp = std::abs(src.data[k]);
+                if (tmp > max_abs) {
+                    max_abs = tmp;
+                }
+            }
+
+            BlockQ40 block;
+            std::memset(&block, 0, sizeof(block));
+            if (max_abs > 0) {
+                float d = max_abs / 7.0f;
+                // 防止d超过Fp16上界导致 d=inf
+                if (d > kFp16Max) {
+                    d = kFp16Max;
+                }
+                block.d = FloatToFp16(d);
+                float stored_d = Fp16ToFloat(block.d);
+                float id = stored_d == 0.0f ? 0.0f : 1.0f / stored_d;
+
+                for (int j = 0; j < kQ40BlockSize / 2; ++j) {
+                    float x0 = 0.0f, x1 = 0.0f;
+                    int idx0 = base + j;
+                    int idx1 = base + j + kQ40BlockSize / 2;
+                    if (idx0 < k_end) {
+                        x0 = src.data[idx0] * id;
+                    }
+                    if (idx1 < k_end) {
+                        x1 = src.data[idx1] * id;
+                    }
+
+                    int qi0 = quantize_q4(x0, idx0);
+                    int qi1 = quantize_q4(x1, idx1);
+            
+                    block.qs[j] = static_cast<uint8_t>(qi0 | (qi1 << 4));
+                }
+            } else {
+                block.d = 0;
+            }
+
+            blocks.push_back(block);
+        }
+    }
+    return blocks;
+}
+
+Tensor DequantizeFromQ40(const std::vector<BlockQ40>& blocks,
+                         const std::vector<int>& shape) {
+    size_t total = CheckedNumel(shape, "(DequantizeFromQ40)");
+
+    int row_size = shape.size() >= 2 ? shape.back() : static_cast<int>(total);
+    int row_num = shape.size() >= 2 ? static_cast<int>(total) / row_size : 1;
+    int row_blocks = (row_size + kQ40BlockSize - 1) / kQ40BlockSize;
+    size_t expected_blocks = static_cast<size_t>(row_num) * row_blocks;
+
+    if (blocks.size() != expected_blocks) {
+        throw std::runtime_error(
+            "(DequantizeFromQ40): block count mismatch: expected " +
+            std::to_string(expected_blocks) + ", got " +
+            std::to_string(blocks.size()));
+    }
+
+    Tensor dst(shape);
+    for (int row = 0; row < row_num; ++row) {
+        int row_offset = row * row_size;
+        for (int row_b = 0; row_b < row_blocks; ++row_b) {
+            int base = row_offset + row_b * kQ40BlockSize;
+            int k_end = std::min(base + kQ40BlockSize, row_offset + row_size);
+            if (row * row_blocks + row_b > blocks.size()) {
+                throw std::runtime_error(
+                    "(DequantizeFromQ40): out of blocks range");
+            }
+            const BlockQ40& block = blocks[row * row_blocks + row_b];
+            float d = Fp16ToFloat(block.d);
+            for (int j = 0; j < kQ40BlockSize / 2; ++j) {
+                int idx0 = base + j;
+                int idx1 = base + j + kQ40BlockSize / 2;
+                // 从高低4位中取出元素
+                int q0 = static_cast<int>(block.qs[j] & 0x0F) - 8;
+                int q1 = static_cast<int>(block.qs[j] >> 4) - 8;
+                if (idx0 < k_end) {
+                    dst.data[idx0] = d * static_cast<float>(q0);
+                }
+                if (idx1 < k_end) {
+                    dst.data[idx1] = d * static_cast<float>(q1);
+                }
             }
         }
     }
