@@ -14,6 +14,7 @@ namespace mini_llama {
 enum class QuantType {
     kF32,
     kQ80,
+    kQ40,
 };
 
 //-------------------------------------------------------------------------
@@ -80,7 +81,7 @@ struct QuantizedTensor {
         if (shape != expected) {
             throw std::runtime_error(
                 std::string(caller) + ": shape mismatch, expected " +
-                QuantizedTensor{QuantType::kF32, expected, {}, {}}.ShapeStringShort() +
+                QuantizedTensor{QuantType::kF32, expected, {}, {}, {}}.ShapeStringShort() +
                 ", got " + ShapeStringShort());
         }
     }

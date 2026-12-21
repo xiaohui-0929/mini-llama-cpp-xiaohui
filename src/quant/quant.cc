@@ -150,7 +150,7 @@ Tensor LinearQuantizedImpl(const Tensor& x,
         throw std::runtime_error(
             "(linear_quantized): dimension mismatch x=" + x.ShapeStringShort() +
             " weight=" +
-            QuantizedTensor{QuantType::kF32, weight_shape, {}, {}}.ShapeStringShort());
+            QuantizedTensor{QuantType::kF32, weight_shape, {}, {}, {}}.ShapeStringShort());
     }
 
     // 校验block数量
@@ -207,6 +207,18 @@ Tensor LinearQuantizedImpl(const Tensor& x,
 float DequantQ80(const BlockQ80& block, int idx) {
     float scale = Fp16ToFloat(block.d);
     return scale * static_cast<float>(block.qs[idx]);
+}
+
+float DequantQ40(const BlockQ40& block, int idx) {
+    float scale = Fp16ToFloat(block.d);
+    int idx_ac = idx % 16;
+    int qi = 0;
+    if (idx >= 0 && idx <= 15) {
+        qi = static_cast<int>(block.qs[idx_ac] & 0x0F) - 8;
+    } else if (idx >= 16 && idx <= 31) {
+        qi = static_cast<int>(block.qs[idx_ac] >> 4) - 8;
+    }
+    return scale * static_cast<float>(qi);
 }
 
 }   // namespace
@@ -430,7 +442,7 @@ Tensor DequantizeFromQ40(const std::vector<BlockQ40>& blocks,
         for (int row_b = 0; row_b < row_blocks; ++row_b) {
             int base = row_offset + row_b * kQ40BlockSize;
             int k_end = std::min(base + kQ40BlockSize, row_offset + row_size);
-            if (row * row_blocks + row_b > blocks.size()) {
+            if (static_cast<size_t>(row * row_blocks + row_b) > blocks.size()) {
                 throw std::runtime_error(
                     "(DequantizeFromQ40): out of blocks range");
             }
@@ -459,6 +471,12 @@ Tensor LinearQ80(const Tensor& x, const std::vector<BlockQ80>& weight,
                  const std::vector<int>& weight_shape) {
     return LinearQuantizedImpl<BlockQ80, kQ80BlockSize>(x, weight, weight_shape,
                                                         DequantQ80);
+}
+
+Tensor LinearQ40(const Tensor& x, const std::vector<BlockQ40>& weight,
+                 const std::vector<int>& weight_shape) {
+    return LinearQuantizedImpl<BlockQ40, kQ40BlockSize>(x, weight, weight_shape,
+                                                        DequantQ40);
 }
 
 Tensor MatmulQ80(const std::vector<BlockQ80>& weight, 

@@ -10,8 +10,11 @@ namespace mini_llama {
 namespace {
 
 constexpr int kMaxArrayDepth  = 16;
-constexpr uint64_t kQuantBlockSize = 32;
-constexpr uint64_t kQuantBlockBytes = 34;
+constexpr uint64_t kQuantBlockSize_Q80 = 32;
+constexpr uint64_t kQuantBlockBytes_Q80 = 34;
+
+constexpr uint64_t kQuantBlockSize_Q40 = 32;
+constexpr uint64_t kQuantBlockBytes_Q40 = 18;
 
 /**
  * 获取剩余字节数量
@@ -348,7 +351,10 @@ void ReadTensorInfo(
         // 获取ggml类型
         uint32_t ggml_type = 0;
         ReadU32(f, ggml_type);
-        if (ggml_type != 0 && ggml_type != 1 && ggml_type != 8 && ggml_type != 12) {
+        if (ggml_type != 0 && ggml_type != 1 && 
+            ggml_type != 2 && 
+            ggml_type != 8 && 
+            ggml_type != 12) {
             throw std::runtime_error("ReadTensorInfo: current tensor ggml type unsupported");
         }
         result.ggml_type = static_cast<GgufGgmlType>(ggml_type);
@@ -370,6 +376,8 @@ void ReadTensorInfo(
         } else if (result.ggml_type == GgufGgmlType::kggml_Q8_0) {
             // 量化类型标记为true
             quantized = true;
+        } else if (result.ggml_type == GgufGgmlType::kggml_Q4_0) {
+            quantized = true;
         }
         if (!quantized && elem_bytes != 0) {
             if (element_number > std::numeric_limits<uint64_t>::max() / elem_bytes) {
@@ -380,16 +388,27 @@ void ReadTensorInfo(
         if (quantized) {
             if (result.ggml_type == GgufGgmlType::kggml_Q8_0) {
                 // Q8_0 需要按照block数量来计算
-                if (element_number % kQuantBlockSize != 0) {
+                if (element_number % kQuantBlockSize_Q80 != 0) {
                     throw std::runtime_error(
                         "ReadTensorInfo: The number of elements cannot be divided by Q8-0 block");
-                    }
-                uint64_t block_number = element_number / kQuantBlockSize;
-                if (block_number > std::numeric_limits<uint64_t>::max() / kQuantBlockBytes) {
+                }
+                uint64_t block_number = element_number / kQuantBlockSize_Q80;
+                if (block_number > std::numeric_limits<uint64_t>::max() / kQuantBlockBytes_Q80) {
                     throw std::runtime_error(
                         "ReadTensorInfo: Q8_0 block byte_size overflow");
                 }
-                result.byte_size = block_number * kQuantBlockBytes;
+                result.byte_size = block_number * kQuantBlockBytes_Q80;
+            } else if (result.ggml_type == GgufGgmlType::kggml_Q4_0) {
+                if (element_number % kQuantBlockSize_Q40 != 0) {
+                    throw std::runtime_error(
+                        "ReadTensorInfo: The number of elements cannot be divided by Q8-0 block");
+                }
+                uint64_t block_number = element_number / kQuantBlockSize_Q40;
+                if (block_number > std::numeric_limits<uint64_t>::max() / kQuantBlockBytes_Q40) {
+                    throw std::runtime_error(
+                        "ReadTensorInfo: Q8_0 block byte_size overflow");
+                }
+                result.byte_size = block_number * kQuantBlockBytes_Q40;
             }
         }
 
