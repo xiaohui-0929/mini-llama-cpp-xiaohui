@@ -896,6 +896,218 @@ static bool TestLinearQ4KMatchesDequant() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Q6_K dequantization
+// ---------------------------------------------------------------------------
+static bool TestQ6KBlockLayout() {
+    MINI_LLAMA_ASSERT_EQ(kQ6KBlockSize, 256);
+    MINI_LLAMA_ASSERT_EQ(sizeof(BlockQ6K), 210);
+    return true;
+}
+
+// 手工构造 block 验证反量化：
+// - 256 个元素分 2 个 128 组，每组内分 4 个 32 元素 quarter（q1..q4）
+// - q1/q2 取 ql 低 4 位，q3/q4 取 ql 高 4 位；高 2 位按 quarter 从 qh 的 2 bit 字段取
+// - 6 bit 原值减 32 还原为有符号值
+// - 每 16 个连续元素共用一个 int8 scale（可正可负）
+// - 反量化公式 w = d * sc * q
+static bool TestQ6KDequantizeManualBlock() {
+    BlockQ6K block{};
+    block.d = 0x3C00;  // FP16 1.0
+
+    block.scales[0] = 1;
+    block.scales[1] = 4;
+    block.scales[2] = 3;
+    block.scales[3] = 2;
+    block.scales[4] = 2;
+    block.scales[6] = -1;
+    block.scales[8] = 1;
+    block.scales[12] = 1;
+
+    block.ql[0] = 0x31;   // 低 4 位 = 1，高 4 位 = 3
+    block.ql[16] = 0x02;  // 低 4 位 = 2
+    block.ql[32] = 0x5A;  // 低 4 位 = 10，高 4 位 = 5
+    block.ql[48] = 0x03;  // 低 4 位 = 3
+    block.ql[64] = 0x0F;  // 低 4 位 = 15，高 4 位 = 0
+
+    // qh[0]: q1 高 2 位 = 0, q2 = 1, q3 = 2, q4 = 3
+    block.qh[0] = 0xE4;
+    // qh[16]: q1 高 2 位 = 1，其余为 0
+    block.qh[16] = 0x01;
+    // qh[32]: q1 高 2 位 = 2，其余为 0
+    block.qh[32] = 0x02;
+
+    std::vector<BlockQ6K> blocks = {block};
+    Tensor dst = DequantizeFromQ6K(blocks, {256});
+    MINI_LLAMA_ASSERT_EQ(dst.size(), 256);
+
+    // 未赋值的 ql/qh 为 0：stored=0 -> q=-32，scale=scales[0]=1
+    MINI_LLAMA_ASSERT_NEAR(dst.data[1], -32.0f, 1e-4f);
+    // idx 0: q = (1 | 0<<4) - 32 = -31, scale=1
+    MINI_LLAMA_ASSERT_NEAR(dst.data[0], -31.0f, 1e-4f);
+    // idx 16: q = (2 | 1<<4) - 32 = -14, scale=4 -> -56
+    MINI_LLAMA_ASSERT_NEAR(dst.data[16], -56.0f, 1e-4f);
+    // idx 32: q = (10 | 1<<4) - 32 = -6, scale=3 -> -18
+    MINI_LLAMA_ASSERT_NEAR(dst.data[32], -18.0f, 1e-4f);
+    // idx 48: q = (3 | 0<<4) - 32 = -29, scale=2 -> -58
+    MINI_LLAMA_ASSERT_NEAR(dst.data[48], -58.0f, 1e-4f);
+    // idx 64: q = (3 | 2<<4) - 32 = 3, scale=2 -> 6
+    MINI_LLAMA_ASSERT_NEAR(dst.data[64], 6.0f, 1e-4f);
+    // idx 96: q = (5 | 3<<4) - 32 = 21, scale=-1 -> -21
+    MINI_LLAMA_ASSERT_NEAR(dst.data[96], -21.0f, 1e-4f);
+    // idx 128（第二个 128 组）：q = (15 | 2<<4) - 32 = 15, scale=1 -> 15
+    MINI_LLAMA_ASSERT_NEAR(dst.data[128], 15.0f, 1e-4f);
+    // idx 192（第二个 128 组的 q3）：q = (0 | 0<<4) - 32 = -32, scale=1 -> -32
+    MINI_LLAMA_ASSERT_NEAR(dst.data[192], -32.0f, 1e-4f);
+    return true;
+}
+
+// 2D 张量按行分块：shape {2, 512} -> 每行 2 个 block，共 4 个 block
+static bool TestQ6KMultiRowMultiBlock() {
+    const uint16_t d_vals[4] = {0x3C00, 0x4000, 0x4200, 0x4400};  // 1.0, 2.0, 3.0, 4.0
+    std::vector<BlockQ6K> blocks;
+    for (int b = 0; b < 4; ++b) {
+        BlockQ6K block{};
+        block.d = d_vals[b];
+        for (int i = 0; i < 16; ++i) {
+            block.scales[i] = 1;
+        }
+        for (int i = 0; i < 128; ++i) {
+            block.ql[i] = 0x11;  // 低/高 4 位均为 1
+        }
+        for (int i = 0; i < 64; ++i) {
+            block.qh[i] = 0xAA;  // 4 个高 2 位字段均为 2 -> stored = 1 | 2<<4 = 33 -> q = 1
+        }
+        blocks.push_back(block);
+    }
+
+    Tensor dst = DequantizeFromQ6K(blocks, {2, 512});
+    MINI_LLAMA_ASSERT_EQ(dst.size(), 1024);
+
+    for (int i = 0; i < 256; ++i) {
+        MINI_LLAMA_ASSERT_NEAR(dst.data[i], 1.0f, 1e-4f);
+    }
+    for (int i = 256; i < 512; ++i) {
+        MINI_LLAMA_ASSERT_NEAR(dst.data[i], 2.0f, 1e-4f);
+    }
+    for (int i = 512; i < 768; ++i) {
+        MINI_LLAMA_ASSERT_NEAR(dst.data[i], 3.0f, 1e-4f);
+    }
+    for (int i = 768; i < 1024; ++i) {
+        MINI_LLAMA_ASSERT_NEAR(dst.data[i], 4.0f, 1e-4f);
+    }
+    return true;
+}
+
+// 全零 block（d=0, scales/ql/qh 全 0）反量化为全 0
+static bool TestQ6KAllZeroBlock() {
+    std::vector<BlockQ6K> blocks(1);
+    Tensor dst = DequantizeFromQ6K(blocks, {256});
+    MINI_LLAMA_ASSERT_EQ(dst.size(), 256);
+    for (size_t i = 0; i < dst.size(); ++i) {
+        MINI_LLAMA_ASSERT_TRUE(std::isfinite(dst.data[i]));
+        MINI_LLAMA_ASSERT_NEAR(dst.data[i], 0.0f, 1e-6f);
+    }
+    return true;
+}
+
+static bool TestDequantizeQ6KRejectsBlockCountMismatch() {
+    BlockQ6K block{};
+
+    try {
+        (void)DequantizeFromQ6K({}, {256});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for too few blocks");
+    } catch (const std::runtime_error& e) {
+        MINI_LLAMA_ASSERT_TRUE(
+            std::string(e.what()).find("(DequantizeFromQ6K)") != std::string::npos);
+    }
+
+    try {
+        (void)DequantizeFromQ6K({block, block}, {256});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for too many blocks");
+    } catch (const std::runtime_error& e) {
+        MINI_LLAMA_ASSERT_TRUE(
+            std::string(e.what()).find("(DequantizeFromQ6K)") != std::string::npos);
+    }
+    return true;
+}
+
+static bool TestDequantizeQ6KRejectsBadShape() {
+    std::vector<BlockQ6K> blocks(1);
+
+    try {
+        (void)DequantizeFromQ6K(blocks, {-1});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for negative shape");
+    } catch (const std::runtime_error&) {
+        // expected
+    }
+
+    try {
+        (void)DequantizeFromQ6K(blocks, {0});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for zero shape");
+    } catch (const std::runtime_error&) {
+        // expected
+    }
+    return true;
+}
+
+// 行长度不是 256 的倍数时应抛出带 (DequantizeFromQ6K) 前缀的错误
+static bool TestDequantizeQ6KRejectsNonMultipleRowSize() {
+    std::vector<BlockQ6K> blocks(1);
+
+    try {
+        (void)DequantizeFromQ6K(blocks, {200});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for non-multiple row size");
+    } catch (const std::runtime_error& e) {
+        MINI_LLAMA_ASSERT_TRUE(
+            std::string(e.what()).find("(DequantizeFromQ6K)") != std::string::npos);
+    }
+
+    std::vector<BlockQ6K> blocks2(2);
+    try {
+        (void)DequantizeFromQ6K(blocks2, {2, 128});
+        MINI_LLAMA_ASSERT_FAIL("expected exception for non-multiple row size");
+    } catch (const std::runtime_error& e) {
+        MINI_LLAMA_ASSERT_TRUE(
+            std::string(e.what()).find("(DequantizeFromQ6K)") != std::string::npos);
+    }
+    return true;
+}
+
+// LinearQ6K 与先反量化再做 F32 点积的结果一致，覆盖 256 个元素的分组/子块映射
+static bool TestLinearQ6KMatchesDequant() {
+    BlockQ6K block{};
+    block.d = 0x3C00;  // FP16 1.0
+    for (int i = 0; i < 16; ++i) {
+        block.scales[i] = static_cast<int8_t>((i % 5) - 2);  // -2..2
+    }
+    for (int i = 0; i < 128; ++i) {
+        block.ql[i] = static_cast<uint8_t>(((i * 7) % 16) | (((i * 3) % 16) << 4));
+    }
+    for (int i = 0; i < 64; ++i) {
+        block.qh[i] = static_cast<uint8_t>((i * 5) & 0xFF);
+    }
+
+    std::vector<BlockQ6K> blocks = {block};
+    std::vector<int> wshape = {1, 256};
+    Tensor w = DequantizeFromQ6K(blocks, wshape);
+
+    Tensor x({256}, 0.0f);
+    for (int i = 0; i < 256; ++i) {
+        x.data[i] = static_cast<float>(i % 7) * 0.25f - 0.5f;
+    }
+
+    float expected = 0.0f;
+    for (int i = 0; i < 256; ++i) {
+        expected += w.data[i] * x.data[i];
+    }
+
+    Tensor out = LinearQ6K(x, blocks, wshape);
+    MINI_LLAMA_ASSERT_EQ(out.size(), 1);
+    MINI_LLAMA_ASSERT_NEAR(out.data[0], expected, 1e-3f);
+    return true;
+}
+
 static struct QuantTestRegistrar {
     QuantTestRegistrar() {
         RegisterTest("q8_0_block_layout", TestQ80BlockLayout);
@@ -953,6 +1165,18 @@ static struct QuantTestRegistrar {
         RegisterTest("dequantize_q4_k_rejects_non_multiple_row_size",
                  TestDequantizeQ4KRejectsNonMultipleRowSize);
         RegisterTest("linear_q4_k_matches_dequant", TestLinearQ4KMatchesDequant);
+        RegisterTest("q6_k_block_layout", TestQ6KBlockLayout);
+        RegisterTest("q6_k_dequantize_manual_block",
+                 TestQ6KDequantizeManualBlock);
+        RegisterTest("q6_k_multi_row_multi_block", TestQ6KMultiRowMultiBlock);
+        RegisterTest("q6_k_all_zero_block", TestQ6KAllZeroBlock);
+        RegisterTest("dequantize_q6_k_rejects_block_count_mismatch",
+                 TestDequantizeQ6KRejectsBlockCountMismatch);
+        RegisterTest("dequantize_q6_k_rejects_bad_shape",
+                 TestDequantizeQ6KRejectsBadShape);
+        RegisterTest("dequantize_q6_k_rejects_non_multiple_row_size",
+                 TestDequantizeQ6KRejectsNonMultipleRowSize);
+        RegisterTest("linear_q6_k_matches_dequant", TestLinearQ6KMatchesDequant);
         RegisterTest("to_tensor_valid", TestToTensorValid);
         RegisterTest("to_tensor_rejects_shape_data_mismatch",
                  TestToTensorRejectsShapeDataMismatch);

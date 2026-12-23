@@ -19,6 +19,9 @@ constexpr uint64_t kQuantBlockBytes_Q40 = 18;
 constexpr uint64_t kQuantBlockSize_Q4K = 256;
 constexpr uint64_t kQuantBlockBytes_Q4K = 144;
 
+constexpr uint64_t kQuantBlockSize_Q6K = 256;
+constexpr uint64_t kQuantBlockBytes_Q6K = 210;
+
 /**
  * 获取剩余字节数量
  */
@@ -354,10 +357,11 @@ void ReadTensorInfo(
         // 获取ggml类型
         uint32_t ggml_type = 0;
         ReadU32(f, ggml_type);
-        if (ggml_type != 0 && ggml_type != 1 && 
-            ggml_type != 2 && 
-            ggml_type != 8 && 
-            ggml_type != 12) {
+        if (ggml_type != 0 && ggml_type != 1 &&
+            ggml_type != 2 &&
+            ggml_type != 8 &&
+            ggml_type != 12 &&
+            ggml_type != 14) {
             throw std::runtime_error("ReadTensorInfo: current tensor ggml type unsupported");
         }
         result.ggml_type = static_cast<GgufGgmlType>(ggml_type);
@@ -377,7 +381,8 @@ void ReadTensorInfo(
             elem_bytes = sizeof(uint16_t);
         } else if (result.ggml_type == GgufGgmlType::kggml_Q8_0 ||
                    result.ggml_type == GgufGgmlType::kggml_Q4_0 ||
-                   result.ggml_type == GgufGgmlType::kggml_Q4_K) {
+                   result.ggml_type == GgufGgmlType::kggml_Q4_K ||
+                   result.ggml_type == GgufGgmlType::kggml_Q6_K) {
             // 量化类型标记为true
             quantized = true;
         }
@@ -422,6 +427,17 @@ void ReadTensorInfo(
                         "ReadTensorInfo: Q4_K block byte_size overflow");
                 }
                 result.byte_size = block_number * kQuantBlockBytes_Q4K;
+            } else if (result.ggml_type == GgufGgmlType::kggml_Q6_K) {
+                if (element_number % kQuantBlockSize_Q6K != 0) {
+                    throw std::runtime_error(
+                        "ReadTensorInfo: The number of elements cannot be divided by Q6-K block");
+                }
+                uint64_t block_number = element_number / kQuantBlockSize_Q6K;
+                if (block_number > std::numeric_limits<uint64_t>::max() / kQuantBlockBytes_Q6K) {
+                    throw std::runtime_error(
+                        "ReadTensorInfo: Q6_K block byte_size overflow");
+                }
+                result.byte_size = block_number * kQuantBlockBytes_Q6K;
             }
         }
 
@@ -444,6 +460,8 @@ const char* GgufReader::GgmlTypeName(uint32_t type) {
         return "Q80";
     } else if (type == 12) {
         return "Q4K";
+    } else if (type == 14) {
+        return "Q6K";
     }
     return "UNSUPPORTED";
 }

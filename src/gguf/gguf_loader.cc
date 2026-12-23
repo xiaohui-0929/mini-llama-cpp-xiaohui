@@ -30,6 +30,9 @@ constexpr uint64_t kQuantBlockBytes_Q40 = sizeof(BlockQ40);
 constexpr uint64_t kQuantBlockSize_Q4K = kQ4KBlockSize;
 constexpr uint64_t kQuantBlockBytes_Q4K = sizeof(BlockQ4K);
 
+constexpr uint64_t kQuantBlockSize_Q6K = kQ6KBlockSize;
+constexpr uint64_t kQuantBlockBytes_Q6K = sizeof(BlockQ6K);
+
 /**
  * 支持的模型架构。
  * 表里没有的架构直接拒绝，不做静默降级（否则 RoPE 用错也不报错）。
@@ -541,6 +544,24 @@ QuantizedTensor LoadTensor(GgufReader& reader, const std::string& name) {
         if (raw.size() != expected) {
             mismatch = true;
         }
+    } else if (info->ggml_type == GgufGgmlType::kggml_Q6_K) {
+        if (numel % kQuantBlockSize_Q6K != 0) {
+            throw std::runtime_error("(BuildWeight) " + name +
+                ": The number of elements cannot be divided by Q6-K block");
+        }
+        if (shape.back() % kQuantBlockSize_Q6K != 0) {
+            throw std::runtime_error("(BuildWeight) " + name +
+                ": row size cannot be divided by Q6-K block");
+        }
+        uint64_t block_number = numel / kQuantBlockSize_Q6K;
+        if (block_number > std::numeric_limits<uint64_t>::max() / kQuantBlockBytes_Q6K) {
+            throw std::runtime_error("(BuildWeight) " + name +
+                        ": Q6_K block byte_size overflow");
+        }
+        expected = block_number * kQuantBlockBytes_Q6K;
+        if (raw.size() != expected) {
+            mismatch = true;
+        }
     }
     if (mismatch) {
         throw std::runtime_error("(BuildWeight) " + name + ": byte count mismatch, got=" +
@@ -584,6 +605,12 @@ QuantizedTensor LoadTensor(GgufReader& reader, const std::string& name) {
         size_t block_number = numel / kQuantBlockSize_Q4K;
         quant_tensor.q4_k_data.resize(block_number);
         std::memcpy(quant_tensor.q4_k_data.data(), raw.data(), raw.size());
+    } else if (info->ggml_type == GgufGgmlType::kggml_Q6_K) {
+        quant_tensor.type = QuantType::kQ6K;
+        quant_tensor.shape = shape;
+        size_t block_number = numel / kQuantBlockSize_Q6K;
+        quant_tensor.q6_k_data.resize(block_number);
+        std::memcpy(quant_tensor.q6_k_data.data(), raw.data(), raw.size());
     }
     return quant_tensor;
 }
@@ -618,7 +645,8 @@ void ValidateLoadedModel(const MiniLlamaModel& model) {
         }
     } else if (model.lm_head.type == QuantType::kQ80 ||
                model.lm_head.type == QuantType::kQ40 ||
-               model.lm_head.type == QuantType::kQ4K) {
+               model.lm_head.type == QuantType::kQ4K ||
+               model.lm_head.type == QuantType::kQ6K) {
         size_t numel = 1;
         for (int dim : model.lm_head.shape) {
             numel *= static_cast<size_t>(dim);
@@ -692,6 +720,8 @@ MiniLlamaModel LoadGgufModel(GgufReader& reader) {
                     return DequantizeFromQ40(qt.q4_0_data, qt.shape);
                 case QuantType::kQ4K:
                     return DequantizeFromQ4K(qt.q4_k_data, qt.shape);
+                case QuantType::kQ6K:
+                    return DequantizeFromQ6K(qt.q6_k_data, qt.shape);
                 case QuantType::kF32:
                 default:
                     return ToTensor(qt);

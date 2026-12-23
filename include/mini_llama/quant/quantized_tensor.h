@@ -16,6 +16,7 @@ enum class QuantType {
     kQ80,
     kQ40,
     kQ4K,
+    kQ6K,
 };
 
 //-------------------------------------------------------------------------
@@ -60,6 +61,22 @@ static_assert(sizeof(BlockQ4K) == sizeof(uint16_t) * 2 + 12 + kQ4KBlockSize / 2,
               "worng Q4_K block size");
 
 //-------------------------------------------------------------------------
+// Q6_K block layout 和ggml保持一致
+//-------------------------------------------------------------------------
+constexpr int kQ6KBlockSize = 256;
+
+struct BlockQ6K {
+    uint8_t ql[128];    // 低 4 位量化值，每字节 2 个
+    uint8_t qh[64];     // 高 2 位量化值，每字节 4 个
+    int8_t scales[16];  // 16 个子块缩放因子，每 16 个权重一个
+    uint16_t d;         // FP16 super-block 缩放因子
+};
+
+static_assert(sizeof(BlockQ6K) == kQ6KBlockSize / 2 + kQ6KBlockSize / 4 +
+                                    kQ6KBlockSize / 16 + sizeof(uint16_t),
+              "worng Q6_K block size");
+
+//-------------------------------------------------------------------------
 // QuantizedTensor
 //-------------------------------------------------------------------------
 struct QuantizedTensor {
@@ -70,6 +87,7 @@ struct QuantizedTensor {
     std::vector<BlockQ80> q8_0_data;
     std::vector<BlockQ40> q4_0_data;
     std::vector<BlockQ4K> q4_k_data;
+    std::vector<BlockQ6K> q6_k_data;
 
     // 获取元素个数
     size_t num_elements() const {
