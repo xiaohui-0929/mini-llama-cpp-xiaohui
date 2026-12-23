@@ -24,12 +24,19 @@ std::vector<BlockQ40> QuantizeToQ40(const Tensor& src);
 Tensor DequantizeFromQ40(const std::vector<BlockQ40>& blocks,
                          const std::vector<int>& shape);
 
+Tensor DequantizeFromQ4K(const std::vector<BlockQ4K>& blocks,
+                         const std::vector<int>& shape);
+
 // Q8_0 Linear算子
 Tensor LinearQ80(const Tensor& x, const std::vector<BlockQ80>& weight,
                  const std::vector<int>& weight_shape);
 
 // Q8_0 Linear算子
 Tensor LinearQ40(const Tensor& x, const std::vector<BlockQ40>& weight,
+                 const std::vector<int>& weight_shape);
+
+// Q4_K Linear算子
+Tensor LinearQ4K(const Tensor& x, const std::vector<BlockQ4K>& weight,
                  const std::vector<int>& weight_shape);
 
 // 伪量化乘法

@@ -225,6 +225,71 @@ static bool TestGgufLoaderLoadsQ80() {
     return true;
 }
 
+/**
+ * 合成 Q4_K 小模型：dim=256（行长度是 256 的倍数）、1 层、vocab=256，
+ * 所有线性权重为 Q4_K（d=2^-8、scale=1、min=0、q=1 -> 反量化值均为 2^-8），
+ * norm 权重为 F32 1.0。验证 Q4_K 加载 + 反量化 + forward 端到端可用。
+ */
+static bool TestGgufLoaderQ4KTinyModel() {
+    MiniLlamaModel model = mini_llama::LoadGgufModel(
+        SourcePath("tests/data/gguf/q4_k_tiny_model.gguf"));
+    MINI_LLAMA_ASSERT_TRUE(model.loaded);
+    MINI_LLAMA_ASSERT_TRUE(model.load_error.empty());
+
+    MINI_LLAMA_ASSERT_EQ(model.config.vocab_size, 256);
+    MINI_LLAMA_ASSERT_EQ(model.config.dim, 256);
+    MINI_LLAMA_ASSERT_EQ(model.config.hidden_dim, 256);
+    MINI_LLAMA_ASSERT_EQ(model.config.n_layers, 1);
+    MINI_LLAMA_ASSERT_EQ(model.config.n_heads, 2);
+    MINI_LLAMA_ASSERT_EQ(model.config.n_kv_heads, 2);
+    MINI_LLAMA_ASSERT_EQ(model.config.head_dim, 128);
+
+    MINI_LLAMA_ASSERT_TRUE(model.token_embedding.shape ==
+                           std::vector<int>({256, 256}));
+    // token_embd.weight 是 Q4_K，加载时已反量化为 F32
+    const float expected_w = 1.0f / 256.0f;  // d = 0x1C00 = 2^-8
+    for (float v : model.token_embedding.data) {
+        MINI_LLAMA_ASSERT_NEAR(v, expected_w, 1e-6f);
+    }
+
+    const auto& lw = model.layers[0];
+    MINI_LLAMA_ASSERT_TRUE(lw.wq.type == QuantType::kQ4K);
+    MINI_LLAMA_ASSERT_TRUE(lw.wq.shape == std::vector<int>({256, 256}));
+    // 256 * 256 / 256 = 256 个 Q4_K block
+    MINI_LLAMA_ASSERT_EQ(lw.wq.q4_k_data.size(), static_cast<size_t>(256));
+    MINI_LLAMA_ASSERT_TRUE(lw.wo.type == QuantType::kQ4K);
+    MINI_LLAMA_ASSERT_TRUE(lw.w_gate.type == QuantType::kQ4K);
+    MINI_LLAMA_ASSERT_TRUE(lw.w_up.type == QuantType::kQ4K);
+    MINI_LLAMA_ASSERT_TRUE(lw.w_down.type == QuantType::kQ4K);
+
+    // tiny fixture 没有 output.weight，lm_head 复用 token_embedding
+    MINI_LLAMA_ASSERT_TRUE(model.lm_head.type == QuantType::kF32);
+    MINI_LLAMA_ASSERT_TRUE(model.lm_head.f32_data == model.token_embedding.data);
+
+    // 能进入 forward 且输出有限
+    MiniLlamaContext ctx(&model);
+    ctx.pos = 0;
+    Tensor logits = ForwardToken(ctx, model, 1);
+    MINI_LLAMA_ASSERT_TRUE(logits.shape == std::vector<int>({256}));
+    for (float v : logits.data) {
+        MINI_LLAMA_ASSERT_TRUE(std::isfinite(v));
+    }
+    return true;
+}
+
+/**
+ * Q4_K 要求每行元素数是 256 的倍数：dim=128 的模型元素总数能整除 256，
+ * 但行长度不满足，加载阶段应明确报错而不是越界。
+ */
+static bool TestGgufLoaderQ4KRejectsNonMultipleRow() {
+    MiniLlamaModel model = mini_llama::LoadGgufModel(
+        SourcePath("tests/data/gguf/q4_k_bad_row_model.gguf"));
+    MINI_LLAMA_ASSERT_TRUE(!model.loaded);
+    MINI_LLAMA_ASSERT_TRUE(!model.load_error.empty());
+    MINI_LLAMA_ASSERT_TRUE(model.load_error.find("Q4-K") != std::string::npos);
+    return true;
+}
+
 static struct GgufLoaderTestRegistrar {
     GgufLoaderTestRegistrar() {
         RegisterTest("gguf_loader_tiny_fixture", TestGgufLoaderTinyFixture);
@@ -238,6 +303,10 @@ static struct GgufLoaderTestRegistrar {
                      TestGgufLoaderRejectsIncompleteConfig);
         RegisterTest("gguf_loader_loads_Q80",
                      TestGgufLoaderLoadsQ80);
+        RegisterTest("gguf_loader_q4_k_tiny_model",
+                     TestGgufLoaderQ4KTinyModel);
+        RegisterTest("gguf_loader_q4_k_rejects_non_multiple_row",
+                     TestGgufLoaderQ4KRejectsNonMultipleRow);
     }
 } gguf_loader_test_registrar;
 

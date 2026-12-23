@@ -229,15 +229,68 @@ bool TestGgufInvalidAlignment() {
     return true;
 }
 
+bool TestGgufParsesQ4KTensor() {
+    mini_llama::GgufReader reader;
+    std::string error;
+    MINI_LLAMA_ASSERT_TRUE(reader.Open(FixturePath("q4_k_tensor.gguf"), error));
+    MINI_LLAMA_ASSERT_EQ(reader.TensorInfo().size(), static_cast<size_t>(2));
+
+    // 1D: 256 元素 -> 1 个 block -> 144 字节
+    const mini_llama::GgufTensorInfo* a = reader.GetTensorInfo("a.weight");
+    MINI_LLAMA_ASSERT_TRUE(a != nullptr);
+    MINI_LLAMA_ASSERT_TRUE(a->ggml_type == mini_llama::GgufGgmlType::kggml_Q4_K);
+    MINI_LLAMA_ASSERT_EQ(a->dims.size(), static_cast<size_t>(1));
+    MINI_LLAMA_ASSERT_EQ(a->dims[0], static_cast<uint64_t>(256));
+    MINI_LLAMA_ASSERT_EQ(a->byte_size, static_cast<uint64_t>(144));
+
+    // 2D: 512 * 2 = 1024 元素 -> 4 个 block -> 576 字节
+    const mini_llama::GgufTensorInfo* b = reader.GetTensorInfo("b.weight");
+    MINI_LLAMA_ASSERT_TRUE(b != nullptr);
+    MINI_LLAMA_ASSERT_TRUE(b->ggml_type == mini_llama::GgufGgmlType::kggml_Q4_K);
+    MINI_LLAMA_ASSERT_EQ(b->dims.size(), static_cast<size_t>(2));
+    MINI_LLAMA_ASSERT_EQ(b->dims[0], static_cast<uint64_t>(512));
+    MINI_LLAMA_ASSERT_EQ(b->dims[1], static_cast<uint64_t>(2));
+    MINI_LLAMA_ASSERT_EQ(b->byte_size, static_cast<uint64_t>(576));
+
+    std::vector<uint8_t> data;
+    MINI_LLAMA_ASSERT_TRUE(reader.ReadTensorData("a.weight", data, error));
+    MINI_LLAMA_ASSERT_EQ(data.size(), static_cast<size_t>(144));
+    // fixture 的 block 固定为 d=0x3C00, dmin=0, scales=..., qs 全 0x11
+    MINI_LLAMA_ASSERT_EQ(data[0], static_cast<uint8_t>(0x00));
+    MINI_LLAMA_ASSERT_EQ(data[1], static_cast<uint8_t>(0x3C));
+    MINI_LLAMA_ASSERT_EQ(data[2], static_cast<uint8_t>(0x00));
+    MINI_LLAMA_ASSERT_EQ(data[3], static_cast<uint8_t>(0x00));
+    MINI_LLAMA_ASSERT_EQ(data[16], static_cast<uint8_t>(0x11));
+
+    data.clear();
+    MINI_LLAMA_ASSERT_TRUE(reader.ReadTensorData("b.weight", data, error));
+    MINI_LLAMA_ASSERT_EQ(data.size(), static_cast<size_t>(576));
+    return true;
+}
+
+bool TestGgufRejectsQ4KBadBlock() {
+    mini_llama::GgufReader reader;
+    std::string error;
+    // 200 个元素不能被 Q4_K block size 256 整除
+    MINI_LLAMA_ASSERT_TRUE(!reader.Open(FixturePath("q4_k_bad_block.gguf"), error));
+    MINI_LLAMA_ASSERT_TRUE(!reader.Loaded());
+    MINI_LLAMA_ASSERT_TRUE(error.find("Q4-K") != std::string::npos);
+    return true;
+}
+
 bool TestGgufTypeNames() {
     MINI_LLAMA_ASSERT_TRUE(
         std::string(mini_llama::GgufReader::GgmlTypeName(0)) == "F32");
     MINI_LLAMA_ASSERT_TRUE(
         std::string(mini_llama::GgufReader::GgmlTypeName(1)) == "F16");
     MINI_LLAMA_ASSERT_TRUE(
-        std::string(mini_llama::GgufReader::GgmlTypeName(8)) == "UNSUPPORTED");     // Q8_0暂不支持
+        std::string(mini_llama::GgufReader::GgmlTypeName(2)) == "Q40");
     MINI_LLAMA_ASSERT_TRUE(
-        std::string(mini_llama::GgufReader::GgmlTypeName(12)) == "UNSUPPORTED");    // Q4_K暂不支持
+        std::string(mini_llama::GgufReader::GgmlTypeName(8)) == "Q80");
+    MINI_LLAMA_ASSERT_TRUE(
+        std::string(mini_llama::GgufReader::GgmlTypeName(12)) == "Q4K");
+    MINI_LLAMA_ASSERT_TRUE(
+        std::string(mini_llama::GgufReader::GgmlTypeName(14)) == "UNSUPPORTED");
 
     MINI_LLAMA_ASSERT_TRUE(
         std::string(mini_llama::GgufReader::GgufMetadataValueTypeName(4)) ==
@@ -274,6 +327,8 @@ static struct GgufReaderTestRegistrar {
                      TestGgufTensorDataOutOfBounds);
         RegisterTest("gguf_truncated_file", TestGgufTruncatedFile);
         RegisterTest("gguf_invalid_alignment", TestGgufInvalidAlignment);
+        RegisterTest("gguf_parses_q4_k_tensor", TestGgufParsesQ4KTensor);
+        RegisterTest("gguf_rejects_q4_k_bad_block", TestGgufRejectsQ4KBadBlock);
         RegisterTest("gguf_type_names", TestGgufTypeNames);
     }
 } gguf_reader_test_registrar;
