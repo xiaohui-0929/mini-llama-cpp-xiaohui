@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <cmath>
+#include <algorithm>
 
 #include "mini_llama/tensor_and_Ops/ops.h"
 #include "mini_llama/tensor_and_Ops/thread_pool.h"
@@ -116,6 +117,17 @@ void CheckedElementMatch(const Tensor& x, const std::string_view caller) {
     }
 }
 
+// 从 scales[12] 中取出第 j 个 sub-block 的 6-bit scale 和 min
+void GetScaleMinK4(int j, const uint8_t* scales, uint8_t* sc, uint8_t* m) {
+    if (j < 4) {
+        *sc = scales[j] & 0x3F;
+        *m = scales[j + 4] & 0x3F;
+    } else {
+        *sc = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
+        *m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+    }
+}
+
 // 模板函数
 template <typename BlockType, int kBlockSize>
 Tensor LinearQuantizedImpl(const Tensor& x,
@@ -149,7 +161,7 @@ Tensor LinearQuantizedImpl(const Tensor& x,
         throw std::runtime_error(
             "(linear_quantized): dimension mismatch x=" + x.ShapeStringShort() +
             " weight=" +
-            QuantizedTensor{QuantType::kF32, weight_shape, {}, {}}.ShapeStringShort());
+            QuantizedTensor{QuantType::kF32, weight_shape, {}, {}, {}}.ShapeStringShort());
     }
 
     // 校验block数量
@@ -206,6 +218,62 @@ Tensor LinearQuantizedImpl(const Tensor& x,
 float DequantQ80(const BlockQ80& block, int idx) {
     float scale = Fp16ToFloat(block.d);
     return scale * static_cast<float>(block.qs[idx]);
+}
+
+float DequantQ40(const BlockQ40& block, int idx) {
+    float scale = Fp16ToFloat(block.d);
+    int idx_ac = idx % 16;
+    int qi = 0;
+    if (idx >= 0 && idx <= 15) {
+        qi = static_cast<int>(block.qs[idx_ac] & 0x0F) - 8;
+    } else if (idx >= 16 && idx <= 31) {
+        qi = static_cast<int>(block.qs[idx_ac] >> 4) - 8;
+    }
+    return scale * static_cast<float>(qi);
+}
+
+// 获取 Q4_K block 内指定 idx 的反量化值
+float DequantQ4K(const BlockQ4K& block, int idx) {
+    const float d = Fp16ToFloat(block.d);
+    const float dmin = Fp16ToFloat(block.dmin);
+    const int g = idx / 64;      // 256 个元素分 4 组，每组 64 个
+    const int pos = idx % 64;
+    const int l = pos % 32;
+    const uint8_t byte = block.qs[g * 32 + l];
+    int q = 0;
+    int sub = 0;
+    if (pos < 32) {
+        q = static_cast<int>(byte & 0x0F);
+        sub = 2 * g;
+    } else {
+        q = static_cast<int>(byte >> 4);
+        sub = 2 * g + 1;
+    }
+    uint8_t sc = 0, m = 0;
+    GetScaleMinK4(sub, block.scales, &sc, &m);
+    return d * static_cast<float>(sc) * static_cast<float>(q) -
+           dmin * static_cast<float>(m);
+}
+
+// 获取 Q6_K block 内指定 idx 的反量化值
+float DequantQ6K(const BlockQ6K& block, int idx) {
+    const float d = Fp16ToFloat(block.d);
+    const int half = idx / 128;        // 256 个元素分 2 组，每组 128 个
+    const int local = idx % 128;
+    const int l = local % 32;          // 0..31
+    const int quarter = local / 32;    // 0..3 对应 q1..q4
+
+    // q1/q3 使用 ql[+0]，q2/q4 使用 ql[+32]；q1/q2 取低 4 位，q3/q4 取高 4 位
+    const uint8_t ql_byte = block.ql[half * 64 + ((quarter & 1) ? 32 : 0) + l];
+    const uint8_t qh_byte = block.qh[half * 32 + l];
+    const int low4 = (quarter < 2) ? static_cast<int>(ql_byte & 0x0F)
+                                   : static_cast<int>(ql_byte >> 4);
+    const int high2 = static_cast<int>((qh_byte >> (quarter * 2)) & 0x03);
+    // 6 bit 原值减去 32 还原为有符号量化值
+    const int q = (low4 | (high2 << 4)) - 32;
+    // 每 16 个连续元素共用一个 int8 scale
+    const float sc = static_cast<float>(block.scales[idx / 16]);
+    return d * sc * static_cast<float>(q);
 }
 
 }   // namespace
@@ -328,10 +396,252 @@ Tensor DequantizeFromQ80(const std::vector<BlockQ80>& blocks,
     return dst;
 }
 
+std::vector<BlockQ40> QuantizeToQ40(const Tensor& src) {
+    if (src.size() == 0) {
+        return {};
+    }
+
+    int row_size = src.num_dims() >= 2 ?
+        src.shape.back() : static_cast<int>(src.size());
+    int row_num = src.num_dims() >= 2 ?
+        static_cast<int>(src.size()) / row_size : 1;
+    int row_blocks = (row_size + kQ40BlockSize - 1) / kQ40BlockSize;
+    size_t total_blocks = static_cast<size_t>(row_blocks) * row_num;
+
+    std::vector<BlockQ40> blocks;
+    blocks.reserve(total_blocks);
+
+    auto quantize_q4 = [](float x, const int idx) -> int {
+        if (std::isnan(x)) {
+            throw std::runtime_error(
+                "(QuantizeToQ40): src.data[" + 
+                std::to_string(idx) + 
+                "] * id is Nan");
+        }
+        x = std::clamp(x, -7.0f, 7.0f);
+        return static_cast<int>(std::round(x + 8.0f));
+    };
+
+    for (int row = 0; row < row_num; ++row) {
+        int row_offset = row * row_size;
+        for (int row_b = 0; row_b < row_blocks; ++row_b) {
+            int base = row_offset + row_b * kQ40BlockSize;
+            int k_end = std::min(base + kQ40BlockSize, row_offset + row_size);
+
+            // 获取当前 block 的最大值
+            float max_abs = 0.0f;
+            for (int k = base; k < k_end; ++k) {
+                float tmp = std::abs(src.data[k]);
+                if (tmp > max_abs) {
+                    max_abs = tmp;
+                }
+            }
+
+            BlockQ40 block;
+            std::memset(&block, 0, sizeof(block));
+            if (max_abs > 0) {
+                float d = max_abs / 7.0f;
+                // 防止d超过Fp16上界导致 d=inf
+                if (d > kFp16Max) {
+                    d = kFp16Max;
+                }
+                block.d = FloatToFp16(d);
+                float stored_d = Fp16ToFloat(block.d);
+                float id = stored_d == 0.0f ? 0.0f : 1.0f / stored_d;
+
+                for (int j = 0; j < kQ40BlockSize / 2; ++j) {
+                    float x0 = 0.0f, x1 = 0.0f;
+                    int idx0 = base + j;
+                    int idx1 = base + j + kQ40BlockSize / 2;
+                    if (idx0 < k_end) {
+                        x0 = src.data[idx0] * id;
+                    }
+                    if (idx1 < k_end) {
+                        x1 = src.data[idx1] * id;
+                    }
+
+                    int qi0 = quantize_q4(x0, idx0);
+                    int qi1 = quantize_q4(x1, idx1);
+            
+                    block.qs[j] = static_cast<uint8_t>(qi0 | (qi1 << 4));
+                }
+            } else {
+                block.d = 0;
+            }
+
+            blocks.push_back(block);
+        }
+    }
+    return blocks;
+}
+
+Tensor DequantizeFromQ40(const std::vector<BlockQ40>& blocks,
+                         const std::vector<int>& shape) {
+    size_t total = CheckedNumel(shape, "(DequantizeFromQ40)");
+
+    int row_size = shape.size() >= 2 ? shape.back() : static_cast<int>(total);
+    int row_num = shape.size() >= 2 ? static_cast<int>(total) / row_size : 1;
+    int row_blocks = (row_size + kQ40BlockSize - 1) / kQ40BlockSize;
+    size_t expected_blocks = static_cast<size_t>(row_num) * row_blocks;
+
+    if (blocks.size() != expected_blocks) {
+        throw std::runtime_error(
+            "(DequantizeFromQ40): block count mismatch: expected " +
+            std::to_string(expected_blocks) + ", got " +
+            std::to_string(blocks.size()));
+    }
+
+    Tensor dst(shape);
+    for (int row = 0; row < row_num; ++row) {
+        int row_offset = row * row_size;
+        for (int row_b = 0; row_b < row_blocks; ++row_b) {
+            int base = row_offset + row_b * kQ40BlockSize;
+            int k_end = std::min(base + kQ40BlockSize, row_offset + row_size);
+            if (static_cast<size_t>(row * row_blocks + row_b) > blocks.size()) {
+                throw std::runtime_error(
+                    "(DequantizeFromQ40): out of blocks range");
+            }
+            const BlockQ40& block = blocks[row * row_blocks + row_b];
+            float d = Fp16ToFloat(block.d);
+            for (int j = 0; j < kQ40BlockSize / 2; ++j) {
+                int idx0 = base + j;
+                int idx1 = base + j + kQ40BlockSize / 2;
+                // 从高低4位中取出元素
+                int q0 = static_cast<int>(block.qs[j] & 0x0F) - 8;
+                int q1 = static_cast<int>(block.qs[j] >> 4) - 8;
+                if (idx0 < k_end) {
+                    dst.data[idx0] = d * static_cast<float>(q0);
+                }
+                if (idx1 < k_end) {
+                    dst.data[idx1] = d * static_cast<float>(q1);
+                }
+            }
+        }
+    }
+
+    return dst;
+}
+
+Tensor DequantizeFromQ4K(const std::vector<BlockQ4K>& blocks,
+                         const std::vector<int>& shape) {
+    size_t total = CheckedNumel(shape, "(DequantizeFromQ4K)");
+    
+    int row_size = shape.size() >= 2 ? shape.back() : static_cast<int>(total);
+    int row_num = shape.size() >= 2 ? static_cast<int>(total) / row_size : 1;
+    // Q4_K 一个 block 固定 256 个元素，行长度必须是 256 的倍数
+    if (row_size % kQ4KBlockSize != 0) {
+        throw std::runtime_error(
+            "(DequantizeFromQ4K): row size must be a multiple of " +
+            std::to_string(kQ4KBlockSize) + ", got " + std::to_string(row_size));
+    }
+    int row_blocks = row_size / kQ4KBlockSize;
+    size_t expected_blocks = static_cast<size_t>(row_num) * row_blocks;
+
+    if (blocks.size() != expected_blocks) {
+        throw std::runtime_error(
+            "(DequantizeFromQ4K): block count mismatch: expected " +
+            std::to_string(expected_blocks) + ", got " +
+            std::to_string(blocks.size()));
+    }
+
+    Tensor dst(shape);
+    for (int row = 0; row < row_num; ++row) {
+        int row_offset = row * row_size;
+        for (int row_b = 0; row_b < row_blocks; ++row_b) {
+            const BlockQ4K& block = blocks[row * row_blocks + row_b];
+            int base = row_offset + row_b * kQ4KBlockSize;
+
+            const float d = Fp16ToFloat(block.d);
+            const float dmin = Fp16ToFloat(block.dmin);
+            const uint8_t* qs = block.qs;
+
+            // 256个元素分 4 组，每组对应 2 个 sub_block
+            for (int g = 0; g < kQ4KBlockSize / 64; ++g) {
+                uint8_t sc1 = 0, m1 = 0, sc2 = 0, m2 = 0;
+                GetScaleMinK4(2 * g, block.scales, &sc1, &m1);
+                GetScaleMinK4(2 * g + 1, block.scales, &sc2, &m2);
+
+                const float d1 = d * static_cast<float>(sc1);
+                const float min1 = dmin * static_cast<float>(m1);
+                const float d2 = d * static_cast<float>(sc2);
+                const float min2 = dmin * static_cast<float>(m2);
+
+                int group_base = base + g * 64;
+                for (int l = 0; l < 32; ++l) {
+                    // 低 4 位
+                    int q0 = static_cast<int>(qs[l] & 0x0F);
+                    dst.data[group_base + l] = d1 * static_cast<float>(q0) - min1;
+                    // 高 4 位
+                    int q1 = static_cast<int>(qs[l] >> 4);
+                    dst.data[group_base + l + 32] = d2 * static_cast<float>(q1) - min2;
+                }
+                qs += 32;
+            }
+        }
+    }
+
+    return dst;
+}
+
+Tensor DequantizeFromQ6K(const std::vector<BlockQ6K>& blocks,
+                         const std::vector<int>& shape) {
+    size_t total = CheckedNumel(shape, "(DequantizeFromQ6K)");
+
+    int row_size = shape.size() >= 2 ? shape.back() : static_cast<int>(total);
+    int row_num = shape.size() >= 2 ? static_cast<int>(total) / row_size : 1;
+    // Q6_K 一个 block 固定 256 个元素，行长度必须是 256 的倍数
+    if (row_size % kQ6KBlockSize != 0) {
+        throw std::runtime_error(
+            "(DequantizeFromQ6K): row size must be a multiple of " +
+            std::to_string(kQ6KBlockSize) + ", got " + std::to_string(row_size));
+    }
+    int row_blocks = row_size / kQ6KBlockSize;
+    size_t expected_blocks = static_cast<size_t>(row_num) * row_blocks;
+
+    if (blocks.size() != expected_blocks) {
+        throw std::runtime_error(
+            "(DequantizeFromQ6K): block count mismatch: expected " +
+            std::to_string(expected_blocks) + ", got " +
+            std::to_string(blocks.size()));
+    }
+
+    Tensor dst(shape);
+    for (int row = 0; row < row_num; ++row) {
+        int row_offset = row * row_size;
+        for (int row_b = 0; row_b < row_blocks; ++row_b) {
+            const BlockQ6K& block = blocks[row * row_blocks + row_b];
+            int base = row_offset + row_b * kQ6KBlockSize;
+            for (int i = 0; i < kQ6KBlockSize; ++i) {
+                dst.data[base + i] = DequantQ6K(block, i);
+            }
+        }
+    }
+
+    return dst;
+}
+
 Tensor LinearQ80(const Tensor& x, const std::vector<BlockQ80>& weight,
                  const std::vector<int>& weight_shape) {
     return LinearQuantizedImpl<BlockQ80, kQ80BlockSize>(x, weight, weight_shape,
                                                         DequantQ80);
+}
+
+Tensor LinearQ40(const Tensor& x, const std::vector<BlockQ40>& weight,
+                 const std::vector<int>& weight_shape) {
+    return LinearQuantizedImpl<BlockQ40, kQ40BlockSize>(x, weight, weight_shape,
+                                                        DequantQ40);
+}
+
+Tensor LinearQ4K(const Tensor& x, const std::vector<BlockQ4K>& weight,
+                 const std::vector<int>& weight_shape) {
+    return LinearQuantizedImpl<BlockQ4K, kQ4KBlockSize>(x, weight, weight_shape,
+                                                        DequantQ4K);
+}
+
+Tensor LinearQ6K(const Tensor& x, const std::vector<BlockQ6K>& weight,
+                 const std::vector<int>& weight_shape) {
+    return LinearQuantizedImpl<BlockQ6K, kQ6KBlockSize>(x, weight, weight_shape,
+                                                        DequantQ6K);
 }
 
 Tensor MatmulQ80(const std::vector<BlockQ80>& weight, 

@@ -70,6 +70,12 @@ Tensor Linear(const Tensor& x, const QuantizedTensor& weight) {
             return LinearF32(x, weight.f32_data, weight.shape);
         case QuantType::kQ80:
             return LinearQ80(x, weight.q8_0_data, weight.shape);
+        case QuantType::kQ40:
+            return LinearQ40(x, weight.q4_0_data, weight.shape);
+        case QuantType::kQ4K:
+            return LinearQ4K(x, weight.q4_k_data, weight.shape);
+        case QuantType::kQ6K:
+            return LinearQ6K(x, weight.q6_k_data, weight.shape);
     }
     throw std::runtime_error("(Linear): unknown quant type");
 }
