@@ -19,6 +19,8 @@
 #include "mini_llama/gguf/gguf.h"
 #include "mini_llama/quant/quantized_tensor.h"
 #include "mini_llama/quant/quant.h"
+#include "mini_llama/tensor_and_Ops/matmul_dispatch.h"
+#include "mini_llama/tensor_and_Ops/thread_pool.h"
 
 // constexpr
 using mini_llama::kQ80BlockSize;
@@ -31,6 +33,7 @@ using mini_llama::RopeType;
 using mini_llama::GgufGgmlType;
 using mini_llama::GgufMetadataValueType;
 using mini_llama::QuantType;
+using mini_llama::MatmulMode;
 
 // struct
 using mini_llama::Tensor;
@@ -105,5 +108,9 @@ using mini_llama::DequantizeFromQ4K;
 using mini_llama::LinearQ4K;
 using mini_llama::DequantizeFromQ6K;
 using mini_llama::LinearQ6K;
+
+using mini_llama::GetThreadCount;
+using mini_llama::SetThreadCount;
+using mini_llama::ParallelFor;
 
 #endif  // TESTS_TEST_NAMES_H_

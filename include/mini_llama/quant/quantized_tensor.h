@@ -83,11 +83,11 @@ struct QuantizedTensor {
     QuantType type = QuantType::kF32;
     std::vector<int> shape;
 
-    std::vector<float> f32_data;
-    std::vector<BlockQ80> q8_0_data;
-    std::vector<BlockQ40> q4_0_data;
-    std::vector<BlockQ4K> q4_k_data;
-    std::vector<BlockQ6K> q6_k_data;
+    std::vector<float> f32_data = {};
+    std::vector<BlockQ80> q8_0_data = {};
+    std::vector<BlockQ40> q4_0_data = {};
+    std::vector<BlockQ4K> q4_k_data = {};
+    std::vector<BlockQ6K> q6_k_data = {};
 
     // 获取元素个数
     size_t num_elements() const {
@@ -116,7 +116,7 @@ struct QuantizedTensor {
         if (shape != expected) {
             throw std::runtime_error(
                 std::string(caller) + ": shape mismatch, expected " +
-                QuantizedTensor{QuantType::kF32, expected, {}, {}, {}}.ShapeStringShort() +
+                QuantizedTensor{QuantType::kF32, expected}.ShapeStringShort() +
                 ", got " + ShapeStringShort());
         }
     }

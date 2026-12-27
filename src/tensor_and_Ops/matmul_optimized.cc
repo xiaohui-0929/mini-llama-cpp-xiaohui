@@ -30,23 +30,27 @@ static Tensor MatmulNaive(const Tensor& a, const Tensor& b) {
     return c;
 }
 
-static Tensor LinearNaive(const Tensor& x, const Tensor& weight) {
-    int in_features = weight.shape[1];
-    int out_features = weight.shape[0];
+static Tensor LinearNaive(const Tensor& x, const std::vector<float>& weight, const std::vector<int>& shape) {
+    int in_features = shape[1];
+    int out_features = shape[0];
     bool is_1d = (x.num_dims() == 1);
 
     Tensor result(is_1d ? std::vector<int>{out_features}
-                        : std::vector<int>{1, out_features},
-                  0.0f);
-    for (int j = 0; j < out_features; ++j) {
-        float sum = 0.0f;
-        for (int k = 0; k < in_features; ++k) {
-            sum += x.data[k] * weight.data[j * in_features + k];
+                        : std::vector<int>{1, out_features});
+    for (int i = 0; i < out_features; ++i) {
+        int base = i * in_features;
+        float sum = 0.0f; 
+        for (int j = 0; j < in_features; ++j) {
+            sum += x[j] * weight[base + j];
         }
-        result.data[j] = sum;
+        result[i] = sum;
     }
 
     return result;
+}
+
+static Tensor LinearNaive(const Tensor& x, const Tensor& weight) {
+    return LinearNaive(x, weight.data, weight.shape);
 }
 
 /**
@@ -72,26 +76,30 @@ static Tensor MatmulThreaded(const Tensor& a, const Tensor& b) {
     return c;
 }
 
-static Tensor LinearThreaded(const Tensor& x, const Tensor& weight) {
-    int in_features = weight.shape[1];
-    int out_features = weight.shape[0];
+static Tensor LinearThreaded(const Tensor& x, const std::vector<float>& weight, const std::vector<int>& shape) {
+    int in_features = shape[1];
+    int out_features = shape[0];
     bool is_1d = (x.num_dims() == 1);
 
     Tensor result(is_1d ? std::vector<int>{out_features}
-                        : std::vector<int>{1, out_features},
-                  0.0f);
-
+                        : std::vector<int>{1, out_features});
+    
     ParallelFor(out_features, [&](int begin, int end) {
-        for (int j = begin; j < end; ++j) {
+        for (int i = begin; i < end; ++i) {
+            int base = i * in_features;
             float sum = 0.0f;
-            for (int k = 0; k < in_features; ++k) {
-                sum += x.data[k] * weight.data[j * in_features + k];
+            for (int j = 0; j < in_features; ++j) {
+                sum += x[j] * weight[base + j];
             }
-            result.data[j] = sum;
+            result[i] = sum;
         }
     });
 
     return result;
+}
+
+static Tensor LinearThreaded(const Tensor& x, const Tensor& weight) {
+    return LinearThreaded(x, weight.data, weight.shape);
 }
 
 /**
@@ -110,26 +118,30 @@ static float DotSimd(const float* a, const float* b, int n) {
  * SIMD implementations
  */
 
-static Tensor LinearSimd(const Tensor& x, const Tensor& weight) {
-    int in_features = weight.shape[1];
-    int out_features = weight.shape[0];
+static Tensor LinearSimd(const Tensor& x, const std::vector<float>& weight, const std::vector<int>& shape) {
+    int in_features = shape[1];
+    int out_features = shape[0];
     bool is_1d = (x.num_dims() == 1);
 
     Tensor result(is_1d ? std::vector<int>{out_features}
                         : std::vector<int>{1, out_features},
                   0.0f);
-    
-    for (int j = 0; j < out_features; ++j) {
-        result.data[j] = DotSimd(x.data.data(),
-                                 weight.data.data() + j * in_features, in_features);
+
+    for (int i = 0; i < out_features; ++i) {
+        int base = i * in_features;
+        result[i] = DotSimd(x.data.data(), weight.data() + base, in_features);
     }
 
     return result;
 }
 
-static Tensor LinearThreadedSimd(const Tensor& x, const Tensor& weight) {
-    int in_features = weight.shape[1];
-    int out_features = weight.shape[0];
+static Tensor LinearSimd(const Tensor& x, const Tensor& weight) {
+    return LinearSimd(x, weight.data, weight.shape);
+}
+
+static Tensor LinearThreadedSimd(const Tensor& x, const std::vector<float>& weight, const std::vector<int>& shape) {
+    int in_features = shape[1];
+    int out_features = shape[0];
     bool is_1d = (x.num_dims() == 1);
 
     Tensor result(is_1d ? std::vector<int>{out_features}
@@ -137,13 +149,17 @@ static Tensor LinearThreadedSimd(const Tensor& x, const Tensor& weight) {
                   0.0f);
 
     ParallelFor(out_features, [&](int begin, int end) {
-        for (int j = begin; j < end; ++j) {
-            result.data[j] = DotSimd(x.data.data(),
-                                      weight.data.data() + j * in_features, in_features);
+        for (int i = begin; i < end; ++i) {
+            int base = i * in_features;
+            result[i] = DotSimd(x.data.data(), weight.data() + base, in_features);
         }
     });
 
     return result;
+}
+
+static Tensor LinearThreadedSimd(const Tensor& x, const Tensor& weight) {
+    return LinearThreadedSimd(x, weight.data, weight.shape);
 }
 
 /**
@@ -199,6 +215,49 @@ Tensor LinearDispatch(const Tensor& x, const Tensor& weight, MatmulMode mode) {
             return LinearThreadedSimd(x, weight);
     }
     return LinearThreadedSimd(x, weight);
+}
+
+Tensor LinearDispatch(
+    const Tensor& x, 
+    const std::vector<float>& weight, 
+    const std::vector<int>& shape, 
+    MatmulMode mode) {
+
+    if (shape.size() != 2 || shape[0] < 0 || shape[1] < 0) {
+		throw std::runtime_error("(LinearDispatch): expected weight shape [out_features, in_features]");
+	}
+    const size_t expected_weight_size =
+        static_cast<size_t>(shape[0]) * static_cast<size_t>(shape[1]);
+    if (weight.size() != expected_weight_size) {
+		throw std::runtime_error(
+            "(LinearDispatch): weight data size mismatch");
+    }
+
+    int in_features = 0;
+    if (x.num_dims() == 1) {
+        in_features = x.shape[0];
+    } else if (x.num_dims() == 2 && x.shape[0] == 1) {
+        in_features = x.shape[1];
+    } else {
+		throw std::runtime_error(
+            "(LinearDispatch): expected x shape [in_features] or [1, in_features]");
+	}
+    if (in_features != shape[1]) {
+		throw std::runtime_error("(LinearDispatch): dimension mismatch");
+    }
+
+    switch (mode) {
+        case MatmulMode::kNaive:
+            return LinearNaive(x, weight, shape);
+        case MatmulMode::kThreaded:
+            return LinearThreaded(x, weight, shape);
+        case MatmulMode::kSimd:
+            return LinearSimd(x, weight, shape);
+        case MatmulMode::kThreadedSimd:
+            return LinearThreadedSimd(x, weight, shape);
+    }
+
+    return LinearThreadedSimd(x, weight, shape);
 }
 
 }   // mini_llama

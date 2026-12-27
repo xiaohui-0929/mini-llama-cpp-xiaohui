@@ -22,6 +22,8 @@ Tensor MatmulDispatch(const Tensor& a, const Tensor& b, MatmulMode mode);
 // 仿射变换 分发调度
 Tensor LinearDispatch(const Tensor& x, const Tensor& weight, MatmulMode mode);
 
+Tensor LinearDispatch(const Tensor& x, const std::vector<float>& weight, const std::vector<int>& shape, MatmulMode mode);
+
 }   // mini_llama
 
 #endif  // INCLUDE_MINI_LLAMA_MATMUL_DISPATCH_H_
