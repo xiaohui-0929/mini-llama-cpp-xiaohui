@@ -15,8 +15,10 @@ namespace mini_llama {
 enum class GgufGgmlType {
     kggml_F32   = 0,
     kggml_F16   = 1,
+    kggml_Q4_0  = 2,
     kggml_Q8_0  = 8,
-    //kggml_Q4_K  = 12  // 暂不考虑
+    kggml_Q4_K  = 12,
+    kggml_Q6_K  = 14
 };
 
 /**
